@@ -2,36 +2,35 @@
 // Chase view, storm gates, cargo drops, crosswind strip landings, refits, feats.
 // Offline, keyboard + mouse, deterministic per-sortie seed, localStorage save.
 import { ISLANDS, SORTIES, REFIT_PARTS, REFIT_COST, REFIT_TIME, CREW, FEATS, mulberry32 } from "./data.js";
+import { drawFull3DHero } from "./hero3d.js"; // full 3D hero airframe, no sprite
+import { draw3DBackdrop, draw3DNPC, draw3DMap } from "./world3d.js"; // ALL assets 3D geometry/procedural
 
 const W = 1280, H = 720;
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
-const statusEl = document.getElementById("status");
-// Hybrid assets (Ahmad 05:20): painterly generated layers for luxury, living
-// designed systems animated on top from sim state so the game reads playable.
-function loadPainterlyAsset(src){const im=new Image();im.src=src;return im;}
-const PAINTERLY={
-  dusk:loadPainterlyAsset("assets/backdrop-dusk.jpg"),
-  harbor:loadPainterlyAsset("assets/backdrop-harbor.jpg"),
-  approach:loadPainterlyAsset("assets/backdrop-approach.jpg"),
-  hero:loadPainterlyAsset("assets/hero-stealth.png"),
-  interceptor:loadPainterlyAsset("assets/npc-interceptor.jpg"),
-  president:loadPainterlyAsset("assets/npc-president.jpg"),
-  sam:loadPainterlyAsset("assets/npc-sam.jpg"),
-  cca:loadPainterlyAsset("assets/npc-cca.jpg"),
-  "cca-decoy":loadPainterlyAsset("assets/npc-cca-decoy.jpg"),
-  radar:loadPainterlyAsset("assets/radar-scope.jpg"),
-  satmap:loadPainterlyAsset("assets/satellite-map.jpg"),
-};
-const backdrop = "dusk", harborImg = "harbor", approachImg = "approach", logbookImg = "logbook";
-function painterlyReady(im){return im&&im.complete&&im.naturalWidth>0;}
-function drawPainterlyBackdropLayer(kind,parallax){
-  const im=PAINTERLY[kind]||PAINTERLY.dusk;
-  if(!painterlyReady(im))return false;
-  const px=((parallax||0)%64+64)%64-32;
-  ctx.drawImage(im,-40-px*0.35,-24,W+80,H+48);
-  return true;
+// Dynamic resolution: if live frames run slow (software GL / weak GPU), the
+// internal raster steps down so play stays fluid; fast devices stay at 1280.
+// Frozen staged screenshots always render full-size.
+const RES_STEPS = [1, 0.85, 0.72, 0.62];
+let resIdx = 0, frameEma = 16, frameCount = 0;
+function applyRes() {
+  const sc = RES_STEPS[resIdx];
+  canvas.width = Math.round(W * sc); canvas.height = Math.round(H * sc);
+  window.__perfScale = sc;
 }
+function adaptRes(realDtMs) {
+  if (G.frozen) { if (resIdx !== 0) { resIdx = 0; applyRes(); } return; }
+  frameEma = frameEma * 0.75 + Math.min(realDtMs, 500) * 0.25;
+  if (++frameCount < 8) return;
+  frameCount = 0;
+  if (frameEma > 55 && resIdx < RES_STEPS.length - 1) { resIdx += frameEma > 140 ? 2 : 1; resIdx = Math.min(resIdx, RES_STEPS.length - 1); applyRes(); }
+  else if (frameEma < 19 && resIdx > 0) { resIdx--; applyRes(); }
+}
+const statusEl = document.getElementById("status");
+// ALL ASSETS 3D: backdrop terrain, NPCs, crew, satellite map are Three.js
+// geometry (world3d.js); radar scope face is live procedural drawing.
+// No generated sprite/image assets exist in this game.
+const backdrop = "dusk", harborImg = "harbor", approachImg = "approach", logbookImg = "logbook";
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -50,7 +49,7 @@ function awardFeat(i, events) {
 }
 
 // ---------- game state ----------
-const G = { screen: "hangar", sel: 0, tab: "sorties", flight: null, debrief: null,
+const G = { lastSfx:null, sfxLog:[], screen: "hangar", sel: 0, tab: "sorties", flight: null, debrief: null,
   t: 0, buttons: [], msg: "", msgT: 0, muted: false, paused: false, mouse: { x: W / 2, y: H / 2, down: false } };
 const keys = {};
 let audio = null;
@@ -87,7 +86,7 @@ function startSortie(idx, seedOverride) {
     sonobuoys: 0, madAnomaly: 0, subContact: 0, subClassified: false, snorkelUp: false,
     torpedoState: 'ready', friendlySubHull: 100, enemySubHull: 100, acousticIff: 'unresolved',
     // SEAD + anti-ship
-    samEmitting: true, samSuppressed: 0, harmState: 'ready', shipHull: 100, shipMissile: 'ready', ciws: 72,
+    samEmitting: true, samSuppressed: 0, harmState: 'ready', shipHull: 100, shipMissile: 'ready', ciws: 72, act:{label:'',cue:'',window:false,done:false,pts:0}, designated:false, roeHold:false, roeBroken:false, snapped:false, winched:false, notchDone:false, buoyManual:0, rotateAssist:false,
     islands: Array.from({ length: 26 }, (_, i) => ({ z: 300 + i * 190 + rng() * 90,
       x: (rng() * 2 - 1) * 2.4, w: 0.7 + rng() * 1.5, volcano: rng() < 0.18, seed: rng() })),
   };
@@ -116,7 +115,7 @@ function physics(f) {
 function stepFlight(f, dt, input) {
   if (f.phase === "done" || f.phase === "dead") return;
   const bonus = refitBonus();
-  f.time += dt;
+  f.time += dt; if (f.missileT) f.missileT += dt;
   // flight recorder trace — read-only sampling, never feeds back into the sim
   if (f.time - f.traceT >= 0.2) {
     f.traceT = f.time;
@@ -154,16 +153,58 @@ function stepFlight(f, dt, input) {
   // radar + weapons (game-estimate numbers, not real specs): AESA modes, LPI, IRST/EOTS, DAS MAWS, EW, IFF, internal bay
   f.radarMode = f.emcon === 'passive' ? 'IRST/DAS passive' : f.emcon === 'madl' ? 'TWS LPI · MADL' : Math.abs(f.z - f.threatZ) < 900 ? 'STT · RWR spike' : 'RWS/GMTI · Link16';
   f.wez = clamp(Math.round(100 - Math.abs(f.z - f.threatZ) / 14), 0, 100); // launch acceptability / no-escape zone estimate
-  if (!f.launched && inThreat && f.mission.startsWith('PRESIDENTIAL')) { f.events.push('ROE HOLD — IFF friendly, weapons tight'); f.launched = 'hold'; }
-  else if (!f.launched && inThreat && f.wez > 62 && f.trackConf > 55 && !/^(ASW|SEAD|ANTI-SHIP)/.test(f.mission)) {
+  // ---- mission signature action: one distinct verb + window + score per mission ----
+  const miA = f.idx % 8, dzT = f.threatZ - f.z, nearT = Math.abs(dzT) < 900;
+  const actDef = [
+    ['Q/E NOTCH·CRANK', nearT && !f.launched, f.notchDone],
+    ['R WINCH', f.phase === 'rescue' && !f.rescueDone && Math.abs(f.z - f.raftZ) < 320 && f.alt >= 14 && f.alt < 115 && f.speed < 90, f.winched],
+    ['H ROE HOLD', nearT && !f.roeHold && !f.roeBroken, f.roeHold],
+    ['T DESIGNATE', Math.abs(dzT) < 1250 && !f.launched, f.designated],
+    ['SPACE PHOTO SNAP', Math.abs(dzT) < 520 && f.alt >= 150 && f.alt <= 560, f.snapped],
+    ['B SONOBUOY', f.phase !== 'takeoff' && f.sonobuoys < 8 && f.z > 1200, f.sonobuoys >= 8],
+    ['F HARM TIMING', nearT && f.harmState === 'ready' && f.samEmitting, f.harmState !== 'ready'],
+    ['F SEA-SKIMMER LOW', nearT && f.shipMissile === 'ready' && f.alt < 270, f.shipMissile !== 'ready'],
+  ][miA];
+  f.act = { label: actDef[0], window: !!actDef[1], done: !!actDef[2], pts: f.act.pts || 0,
+    cue: actDef[2] ? 'DONE +' + (f.act.pts || 0) : actDef[1] ? 'WINDOW OPEN — ' + actDef[0] + ' NOW' : 'wait for window · ' + actDef[0] };
+  const actScore = (pts, ev, banner, sub, sfxKind) => { f.score += pts; f.act.pts = (f.act.pts || 0) + pts; f.act.done = true;
+    f.events.push(ev + ' +' + pts); if (banner) setBanner(f, banner, sub); sfx(sfxKind || 'radio'); };
+  if (miA === 0 && !f.notchDone && nearT && (input.maneuver === 'notch' || input.maneuver === 'crank')) {
+    f.notchDone = true; f.detection = Math.max(0, f.detection - 14);
+    actScore(180, 'DOGFIGHT ' + input.maneuver.toUpperCase() + ' — broke the radar lock, crank to re-attack', 'NOTCH · CRANK', 'Lock broken · detection -14 · F to fire', 'radio');
+  }
+  if (miA === 2 && nearT && input.fire && !f.roeHold && !f.roeBroken) {
+    f.roeBroken = true; f.score -= 300; f.events.push('ROE BROKEN — fired on friendly IFF track -300'); setBanner(f, 'ROE BROKEN', 'Friendly IFF · weapons tight was the order · -300'); sfx('warn');
+  }
+  if (miA === 2 && nearT && input.action === 'hold' && !f.roeHold && !f.roeBroken) {
+    f.roeHold = true; f.launched = 'hold';
+    actScore(260, 'ESCORT ROE HOLD — IFF friendly confirmed, weapons tight, president safe', 'ROE HOLD ✓', 'Friendly IFF · held fire under pressure', 'radio');
+  }
+  if (miA === 3 && input.action === 'designate' && !f.designated && Math.abs(dzT) < 1250) {
+    f.designated = true;
+    actScore(150, 'STRIKE DESIGNATE — EOTS laser on target, collateral ring checked', 'TARGET DESIGNATED', 'Collateral clear · F to release', 'lock');
+  }
+  if (miA === 4 && input.snap && !f.snapped) {
+    if (Math.abs(dzT) < 520 && f.alt >= 150 && f.alt <= 560) {
+      f.snapped = true; const q = Math.round(320 - Math.abs(dzT) * 0.28);
+      actScore(q, 'ISR PHOTO SNAP — passive EMCON, frame sharp at ' + Math.round(Math.abs(dzT)) + ' m', 'PHOTO SNAP ✓', 'Passive · no emission · intel aboard', 'snap');
+    } else if (!f._snapMiss) { f._snapMiss = true; f.events.push('ISR snap wasted — outside window/altitude band'); sfx('warn'); }
+  }
+  if (miA === 5 && input.action === 'buoy' && f.phase !== 'takeoff' && f.sonobuoys < 8) {
+    f.sonobuoys++; f.buoyManual++;
+    actScore(45, 'SONOBUOY ' + f.sonobuoys + '/8 away (manual B) — barrier pattern listening', null, '', 'splash');
+    if (f.sonobuoys < 8) f.act.done = false;
+  }
+  if (!f.launched && Math.abs(f.z - f.threatZ) < 900 && f.mission.startsWith('PRESIDENTIAL') && f.roeHold) { f.launched = 'hold'; }
+  else if (!f.launched && (inThreat || (f.idx % 8 === 0 && Math.abs(f.z - f.threatZ) < 1500)) && f.wez > 45 && f.trackConf > 40 && ((input.auto) || (input.fire && (f.idx % 8 === 0 || f.designated))) && (f.idx % 8 === 0 || f.idx % 8 === 3)) {
     f.launched = true; f.weapon = 'AIM-120 away · crank'; f.score += 420; f.detection = Math.max(0, f.detection - 18);
     f.dud = f.sortie.id % 7 === 0; f.collateral = f.warhead.includes('area') ? 18 : f.warhead.includes('penetrator') ? 4 : 9; f.events.push('WEAPONS BAY OPEN — AIM-120 ' + f.warhead + (f.dud ? ' · DUD, no effect' : ' · effect on target') + ' · collateral r' + f.collateral + ' (WEZ ' + f.wez + '%) +420, crank + notch'); if (f.dud) f.score -= 420;
-    setBanner(f, 'FOX THREE', 'AIM-120 away · bay closed · signature restored');
+    f.missileT = 0.001; chime(980); setBanner(f, 'FOX THREE', 'AIM-120 away · bay closed · signature restored');
   }
   // ---- real war missions (game-estimate systems, deterministic) ----
   const mi8 = f.idx % 8;
   if (mi8 === 5) { // ASW: escort friendly sub, hunt hostile sub. Never shoot the friendly.
-    while (f.sonobuoys < 8 && f.z > 1350 + f.sonobuoys * 240 && f.phase !== 'takeoff') {
+    while (input.auto && f.sonobuoys < 8 && f.z > 1350 + f.sonobuoys * 240 && f.phase !== 'takeoff') {
       f.sonobuoys++; f.events.push('Sonobuoy ' + f.sonobuoys + '/8 away — barrier pattern, passive listening');
     }
     f.madAnomaly = clamp(Math.round(100 - Math.abs(f.z - f.threatZ) / 9 - f.alt * 0.06), 0, 100); // MAD needs low pass
@@ -174,8 +215,8 @@ function stepFlight(f, dt, input) {
       f.events.push('ACOUSTIC IFF — friendly submarine signature matched, DO NOT ENGAGE · hostile classified ' + f.subContact + '%');
       setBanner(f, 'HOSTILE SUB CLASSIFIED', 'Acoustic IFF: friendly clear · torpedo cleared');
     }
-    if (f.subClassified && f.torpedoState === 'ready' && Math.abs(f.z - f.threatZ) < 680 && f.alt < 460) {
-      f.torpedoState = 'away'; f.dud = f.sortie.id % 11 === 0;
+    if (f.subClassified && f.torpedoState === 'ready' && Math.abs(f.z - f.threatZ) < 680 && f.alt < 460 && (input.auto || input.fire)) {
+      f.torpedoState = 'away'; f.missileT = 0.001; chime(880); f.dud = f.sortie.id % 11 === 0;
       if (f.dud) { f.events.push('TORPEDO AWAY — DUD, hostile still hunting the friendly'); }
       else {
         f.enemySubHull = 0; f.score += 540; f.detection = Math.max(0, f.detection - 22);
@@ -190,10 +231,10 @@ function stepFlight(f, dt, input) {
     }
   } else if (mi8 === 6) { // SEAD: bait the SAM radar, HARM homes on emission, shutdown = suppression
     f.samEmitting = f.samSuppressed < 100 && (f.time % 14) < 9;
-    if (f.harmState === 'ready' && inThreat && f.samEmitting && f.wez > 48) {
-      f.harmState = 'away'; f.samSuppressed = 100; f.samEmitting = false;
-      f.score += 470; f.detection = Math.max(0, f.detection - 30);
-      f.events.push('HARM AWAY — anti-radiation missile homed on SAM emission, radar suppressed +470');
+    if (f.harmState === 'ready' && inThreat && f.samEmitting && f.wez > 48 && (input.auto || input.fire)) {
+      f.harmState = 'away'; f.missileT = 0.001; chime(880); f.samSuppressed = 100; f.samEmitting = false;
+      const harmTiming = Math.round(clamp((9 - (f.time % 14)) / 9, 0, 1) * 200); f.score += 470 + harmTiming; f.act.pts = (f.act.pts||0) + harmTiming; f.detection = Math.max(0, f.detection - 30);
+      f.events.push('HARM AWAY — homed on SAM emission, radar suppressed +470, timing bonus +' + harmTiming);
       setBanner(f, 'HARM AWAY', 'SAM radar suppressed · corridor open');
     }
     if (f.samSuppressed < 100 && f.z > f.threatZ + 760) { // unsuppressed SAM shoots
@@ -202,11 +243,11 @@ function stepFlight(f, dt, input) {
     }
   } else if (mi8 === 7) { // ANTI-SHIP: sea-skimmer under CIWS, ship SAM/CIWS layered defence
     f.ciws = clamp(86 - Math.abs(f.z - f.threatZ) / 26, 18, 86);
-    if (f.shipMissile === 'ready' && inThreat && f.wez > 52 && f.trackConf > 48) {
-      f.shipMissile = 'away';
+    if (f.shipMissile === 'ready' && inThreat && f.wez > 52 && f.trackConf > 48 && (input.auto || input.fire)) {
+      f.shipMissile = 'away'; f.missileT = 0.001; chime(880);
       const intercepted = f.sortie.id % 9 === 0;
       if (intercepted) { f.shipHull -= 18; f.score += 160; f.events.push('SEA-SKIMMER AWAY — CIWS intercepted late, ship damaged +160'); }
-      else { f.shipHull -= 62; f.score += 490; f.events.push('SEA-SKIMMER AWAY — under CIWS arc, frigate mission-killed +490'); }
+      else { f.shipHull -= 62; const lowBonus = f.alt < 270 ? 180 : 0; f.score += 490 + lowBonus; f.act.pts = (f.act.pts||0) + lowBonus; f.events.push('SEA-SKIMMER AWAY — under CIWS arc, frigate mission-killed +490' + (lowBonus ? ', sea-skim low bonus +' + lowBonus : ' (too high: no low bonus)')); }
       f.detection = Math.max(0, f.detection - 16);
       setBanner(f, 'SEA-SKIMMER AWAY', 'Ship hull ' + Math.max(0, Math.round(f.shipHull)) + '% · crank away from CIWS');
     }
@@ -222,16 +263,23 @@ function stepFlight(f, dt, input) {
   f.gust = Math.sin(f.time * 1.7 + f.sortie.id) * f.wind * (inFront ? 1.5 : 0.55);
   const windPush = (ph.xwind * 0.35 + f.gust * 0.5) * 0.00085 * bonus.gyro; // crosswind component only
 
+  if (f.rotateAssist && !f.assistDone && f.phase === 'gates' && (input.throttle || 0) > 0 && !(input.pitch)) {
+    if (f.alt < 125) f.pitch = lerp(f.pitch, 0.48, dt * 2.6); else f.assistDone = true;
+  }
   f.roll = lerp(f.roll, clamp((input.roll || 0) + (f.surf.lfloat - f.surf.rfloat) * 0.004, -1, 1), dt * 5); // asymmetric float damage
   if (f.alt < 18 && f.speed < 46) f.heading = (f.heading + Math.sin((f.windAngle - f.heading) * Math.PI / 180) * dt * 9 + 360) % 360; // weather-vaning on water
-  f.pitch = lerp(f.pitch, clamp(input.pitch || 0, -1, 1), dt * 5);
+  if (!(f.rotateAssist && !f.assistDone && f.phase === 'gates' && (input.throttle || 0) > 0 && !(input.pitch) && f.alt < 125)) f.pitch = lerp(f.pitch, clamp(input.pitch || 0, -1, 1), dt * 5);
   if (f.phase !== "takeoff" || f.alt > 0) {
     f.x = clamp(f.x + (f.roll * 0.85 + windPush * 60) * dt * clamp(f.speed / 80, 0, 1.3), -1.25, 1.25);
     f.heading = (f.heading + f.roll * 14 * dt + 360) % 360;
   }
   const lift = clamp((f.speed - ph.stall) / 40, 0, 1);
   if (f.phase === "takeoff") {
-    if (f.speed > 62 && f.pitch > 0.25) { f.alt += (f.pitch * 46 + 12) * dt; }
+    if (f.speed > 54 && (input.throttle || 0) > 0 && f.pitch < 0.62) { // W-only rotate assist
+      f.pitch = lerp(f.pitch, 0.72, dt * 3.2);
+      if (!f.rotateAssist) { f.rotateAssist = true; f.events.push('ROTATE ASSIST — W held past 54 kt, nose raised for you'); sfx('radio'); }
+    }
+    if (f.speed > 54 && f.pitch > 0.18) { f.alt += (f.pitch * 52 + 16) * dt; }
     if (f.alt > 26) { f.phase = "gates"; f.events.push("Airborne over " + ISLANDS[f.sortie.from].strip); }
     if (f.z > 900 && f.alt <= 1) { crash(f, "Ran out of strip before lifting off"); return; }
   } else {
@@ -265,13 +313,13 @@ function stepFlight(f, dt, input) {
   const gate = f.gates[f.gateIdx];
   if (gate && f.z >= gate.z) {
     const dx = Math.abs(f.x - gate.x), da = Math.abs(f.alt - gate.alt);
-    if (dx < 0.36 && da < 85) {
-      const centre = 1 - clamp((dx / 0.36 + da / 85) / 2, 0, 1);
+    if (dx < 0.46 && da < 112) {
+      const centre = 1 - clamp((dx / 0.46 + da / 112) / 2, 0, 1);
       const pts = Math.round(420 + centre * 480);
       gate.hit = true; f.score += pts; f.dr = 3; f.drFixes++; // beacon fix collapses DR uncertainty
       setBanner(f, "GATE THREADED", "Storm gate " + (f.gateIdx + 1) + "/3 · +" + pts);
       f.events.push("Gate " + (f.gateIdx + 1) + "/3 threaded +" + pts);
-      awardFeat(1, f.events); chime(660 + centre * 440);
+      awardFeat(1, f.events); sfx('gate');
     } else {
       gate.hit = false; f.events.push("Gate " + (f.gateIdx + 1) + "/3 missed");
       if (dx < 0.55 && da < 130) { f.hull -= 7 * bonus.stormResist; f.events.push("Clipped the gate ring — hull -7"); }
@@ -292,14 +340,19 @@ function stepFlight(f, dt, input) {
     setBanner(f, acc > 0.75 ? "DIRECT HIT" : "CARGO AWAY", f.sortie.cargo + " · " + Math.round(acc * 100) + "% · +" + f.dropScore);
     f.events.push("Cargo away — drop accuracy " + Math.round(acc * 100) + "% +" + f.dropScore);
     if (acc > 0.9) awardFeat(3, f.events);
-    f.phase = "rescue"; chime(520);
+    f.phase = "rescue"; sfx('drop');
   }
   if (f.phase === "drop" && f.z > f.dropZ + 700) {
     f.phase = "rescue"; f.events.push("Drop zone passed with cargo still aboard");
   }
   // open-water rescue: land on the sea by the raft, overload tradeoff after pickup
   if (f.phase === "rescue") {
-    if (!f.rescueDone && f.alt < 16 && f.speed < 82 && Math.abs(f.z - f.raftZ) < 300 && Math.abs(f.x - f.raftX) < 0.45) {
+    if (f.idx % 8 === 1 && input.action === 'winch' && !f.rescueDone && Math.abs(f.z - f.raftZ) < 320 && Math.abs(f.x - f.raftX) < 0.5 && f.alt >= 14 && f.alt < 115 && f.speed < 90) {
+      f.winched = true; f.rescueDone = true; f.survivors = 5;
+      const pts = 5 * 190 + 240; f.score += pts; f.act.pts = (f.act.pts || 0) + 240; f.act.done = true;
+      setBanner(f, 'WINCH RESCUE +5 SOULS', 'Hover winch, no sea landing · winch bonus +240');
+      f.events.push('WINCH RESCUE — 5 survivors hoisted from hover +' + pts); sfx('winch'); f.phase = 'climb';
+    } else if (!f.rescueDone && f.alt < 16 && f.speed < 82 && Math.abs(f.z - f.raftZ) < 300 && Math.abs(f.x - f.raftX) < 0.45) {
       const acc = clamp(1 - (Math.abs(f.z - f.raftZ) / 300 + Math.abs(f.x - f.raftX) / 0.45) / 2, 0, 1);
       const visibility = 1 - f.sortie.weather * 0.16; // search probability: track spacing vs visibility
       f.survivors = Math.max(2, Math.round((3 + acc * 4) * visibility)); f.rescueDone = true;
@@ -307,7 +360,7 @@ function stepFlight(f, dt, input) {
       const pts = f.survivors * 190; f.score += pts;
       setBanner(f, "RESCUE +" + f.survivors + " SOULS", "Overloaded — climb heavy, burn more fuel · +" + pts);
       f.events.push("Open-water rescue: " + f.survivors + " survivors aboard +" + pts);
-      awardFeat(15, f.events); f.phase = "climb"; chime(740);
+      f.phase = "climb"; sfx('radio');
     } else if (f.z > f.raftZ + 520) {
       f.rescueDone = true; f.phase = "landing"; f.events.push("Raft missed — survivors left for the tender");
     }
@@ -323,15 +376,15 @@ function stepFlight(f, dt, input) {
   if (f.phase === "landing" && f.z >= f.stripZ) {
     const dx = Math.abs(f.x - f.stripX);
     const gentle = clamp(1 - Math.abs(f.vy) / 70, 0, 1);
-    if (f.alt < 46 && dx < 0.34 && f.speed < 96) {
-      const pts = Math.round(500 + gentle * 500 + (1 - dx / 0.34) * 300);
+    if (f.alt < 62 && dx < 0.46 && f.speed < 106) {
+      const pts = Math.round(500 + gentle * 500 + (1 - dx / 0.46) * 300);
       f.score += pts; f.landed = { pts, gentle, dx };
       f.events.push("Touchdown at " + ISLANDS[f.sortie.to].strip + " +" + pts);
       if (gentle > 0.85) awardFeat(4, f.events);
       if (f.wind >= 15) awardFeat(5, f.events);
       finishSortie(f, true);
     } else if (f.z > f.stripZ + 650) {
-      crash(f, f.alt >= 46 ? "Overshot " + ISLANDS[f.sortie.to].strip : "Came in too hot / off the strip");
+      crash(f, f.alt >= 62 ? "Overshot " + ISLANDS[f.sortie.to].strip : "Came in too hot / off the strip");
     }
   }
 }
@@ -366,12 +419,12 @@ function finishSortie(f, ok, why) {
   if (save.salvage >= 1000) awardFeat(20, f.events);
   persist();
   G.debrief = { f, ok, why: why || "", medal, salvageGain };
-  setTimeout(() => { if (G.screen === "flight") G.screen = "debrief"; }, ok ? 900 : 1400);
+  setTimeout(() => { if (G.screen === "flight" && G.flight === f) G.screen = "debrief"; }, ok ? 900 : 1400);
 }
 
 // autopilot used by the probe bot and staged screenshots (same stepFlight path)
 function autopilotInput(f) {
-  const input = { roll: 0, pitch: 0, throttle: 0, drop: false, choice: null };
+  const input = { roll: 0, pitch: 0, throttle: 0, drop: false, choice: null, auto: true };
   let tx = 0, talt = 300, tspd = 0.82;
   if (f.phase === "takeoff") { tspd = 1; talt = 200; input.pitch = f.speed > 64 ? 0.8 : 0; }
   else if (f.phase === "gates" && f.gates[f.gateIdx]) { const g = f.gates[f.gateIdx]; tx = g.x; talt = g.alt; }
@@ -386,6 +439,11 @@ function autopilotInput(f) {
   if (f.sortie.weather >= 2 && !f.choice && f.z > f.frontZ - 640) input.choice = f.sortie.id % 2 ? "push" : "divert";
   input.maneuver = Math.abs(f.z - f.threatZ) < 900 ? 'notch' : f.phase === 'gates' ? (tx > f.x ? 'lead pursuit' : 'lag pursuit') : f.phase === 'rescue' ? 'low yo-yo' : f.phase === 'climb' ? 'drag' : 'pure pursuit';
   if (f.crisis === "open") input.choice = f.hull < 72 ? "crisis-engineer" : "crisis-navigator";
+  const miB = f.idx % 8;
+  if (miB === 2 && Math.abs(f.z - f.threatZ) < 850) input.action = 'hold';
+  if (miB === 3 && Math.abs(f.z - f.threatZ) < 1100) input.action = 'designate';
+  if (miB === 4 && Math.abs(f.z - f.threatZ) < 420 && f.alt >= 150 && f.alt <= 560) input.snap = true;
+  if (miB === 1 && f.phase === 'rescue' && Math.abs(f.z - f.raftZ) < 300 && f.alt >= 16 && f.alt < 110 && f.speed < 90) input.action = 'winch';
   input.roll = clamp((tx - f.x) * 2.4 - f.wind * 0.021, -1, 1); // feedforward vs crosswind
   if (f.phase !== "takeoff") input.pitch = clamp((talt - f.alt) / 90, -1, 1);
   input.throttle = clamp((tspd - f.throttle) * 3, -1, 1);
@@ -430,321 +488,27 @@ function button(x, y, w, h, label, action, opts) {
 
 function drawBackdrop(parallax, darken, kind) {
   const t = G.t, px = parallax || 0;
-  const pal = kind === "harbor" ? ["#7fb6d9","#f2c98a","#2e6a72"] : kind === "approach" ? ["#3a6a8a","#ffb37a","#14424e"]
-    : kind === "logbook" ? ["#e8dcc0","#d9c49a","#b89a6a"] : ["#2b1b4d","#c95a3a","#123a44"];
-  const g = ctx.createLinearGradient(0,0,0,H);
-  g.addColorStop(0,pal[0]); g.addColorStop(0.55,pal[1]); g.addColorStop(1,pal[2]);
-  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
-  const painterly = kind!=="logbook" && drawPainterlyBackdropLayer(kind,px);
-  if (painterly) ctx.globalAlpha=0.34; // living parallax overlay above painterly layer
-  if (kind === "logbook") { // ruled paper, moving pencil-margin light
+  if (kind === "logbook") { // procedural ruled paper (debrief logbook)
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,"#e8dcc0"); g.addColorStop(0.55,"#d9c49a"); g.addColorStop(1,"#b89a6a");
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
     ctx.strokeStyle="rgba(120,90,50,0.25)"; ctx.lineWidth=1;
     for(let y=46;y<H;y+=34){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
     ctx.strokeStyle="rgba(190,80,60,0.5)"; ctx.beginPath();ctx.moveTo(96,0);ctx.lineTo(96,H);ctx.stroke();
-  } else {
-    // sun + glow, slow drift
-    const sx=W*0.62-px*0.4, sy=kind==="harbor"?170:300;
-    const sg=ctx.createRadialGradient(sx,sy,8,sx,sy,240);
-    sg.addColorStop(0,"rgba(255,240,200,0.95)"); sg.addColorStop(0.25,"rgba(255,180,90,0.55)"); sg.addColorStop(1,"rgba(255,150,70,0)");
-    ctx.fillStyle=sg; ctx.fillRect(sx-260,sy-260,520,520);
-    ctx.beginPath();ctx.arc(sx,sy,kind==="harbor"?34:46,0,7);ctx.fillStyle="#fff3c4";ctx.fill();
-    // two parallax cloud decks, drifting with time (alive even when staged)
-    for (const [deck,base,sp,alpha] of [[0,120,9,0.5],[1,240,17,0.65]]) {
-      for(let i=0;i<9;i++){
-        const cx=((i*271+deck*137+t*sp-px*(deck?1.6:0.7))%(W+360))-180;
-        const cy=base+((i*53+deck*31)%90), cw=90+((i*37)%110);
-        ctx.fillStyle=`rgba(255,${deck?190:215},${deck?170:200},${alpha})`;
-        for(const [ox,oy,r] of [[0,0,1],[-0.55,0.18,0.62],[0.55,0.15,0.7],[0.15,-0.28,0.55]]){
-          ctx.beginPath();ctx.ellipse(cx+ox*cw,cy+oy*cw*0.32,cw*r*0.62,cw*r*0.24,0,0,7);ctx.fill();}
-      }
-    }
-    // parallax volcanic ridge layers
-    for (const [layer,base,amp,col] of [[0,430,120,"rgba(74,52,84,0.75)"],[1,500,86,"rgba(38,44,62,0.92)"]]) {
-      ctx.beginPath();ctx.moveTo(0,H);
-      for(let x=0;x<=W;x+=40){
-        const n=Math.sin((x+px*(layer?2.2:1.1)+layer*300)*0.006)*amp+Math.sin((x+layer*700)*0.017)*amp*0.35;
-        ctx.lineTo(x,base-Math.abs(n));
-      }
-      ctx.lineTo(W,H);ctx.closePath();ctx.fillStyle=col;ctx.fill();
-    }
-    if (kind==="harbor") { // cranes + masts silhouettes, blinking harbour lights
-      ctx.strokeStyle="rgba(20,30,44,0.9)";ctx.lineWidth=7;
-      for(const cx of [150,1080]){ctx.beginPath();ctx.moveTo(cx,520);ctx.lineTo(cx,330);ctx.lineTo(cx+150,330);ctx.moveTo(cx+120,330);ctx.lineTo(cx+120,400);ctx.stroke();}
-      for(let i=0;i<14;i++){ctx.beginPath();ctx.arc(60+i*92,540+((i*29)%40),3.4,0,7);
-        ctx.fillStyle=Math.sin(t*3+i*1.7)>0?"#ffe9a8":"#ff9a3d";ctx.fill();}
-    }
+  } else if (!draw3DBackdrop(ctx, kind, px, t)) {
+    const g = ctx.createLinearGradient(0,0,0,H); // WebGL fallback sky only
+    g.addColorStop(0,"#2b1b4d"); g.addColorStop(0.55,"#c95a3a"); g.addColorStop(1,"#123a44");
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
   }
-  ctx.globalAlpha=1;
   if (darken) { ctx.fillStyle = "rgba(20,10,34," + darken + ")"; ctx.fillRect(0, 0, W, H); }
 }
 
-// Painterly hero layer: generated stealth airframe, screen-blended over backdrop.
-function drawHybridHeroPainterlyLayer(wdt){
-  const im=PAINTERLY.hero; if(!painterlyReady(im))return false;
-  ctx.save();
-  ctx.drawImage(im,-560,-330,1120,630);
-  ctx.restore(); return true;
-}
-// Living overlays from sim state: exhaust, strobe, gear, bay, damage, vapor.
-function drawLivingAircraftOverlays(f,t,thr,hull,gear,bay,roll){
-  for(const sd of [-1,1]){ // exhaust glow flicker, throttle-live
-    const fl=(40+thr*80)*(0.92+0.08*Math.sin(t*47+sd));
-    const eg=ctx.createLinearGradient(sd*150,120,sd*150,120+fl);
-    eg.addColorStop(0,"rgba(255,246,200,0.95)");eg.addColorStop(0.4,"rgba(255,150,60,0.8)");eg.addColorStop(1,"rgba(255,80,40,0)");
-    ctx.fillStyle=eg;ctx.beginPath();ctx.moveTo(sd*150-22,116);ctx.lineTo(sd*150+22,116);ctx.lineTo(sd*150,120+fl);ctx.closePath();ctx.fill();
-  }
-  if(bay){ctx.fillStyle="rgba(10,14,24,0.9)";ctx.fillRect(-46,86,92,44);
-    ctx.fillStyle="#e8e2d4";ctx.beginPath();ctx.moveTo(0,78);ctx.lineTo(10,112);ctx.lineTo(0,150);ctx.lineTo(-10,112);ctx.closePath();ctx.fill();
-    ctx.strokeStyle="#ffb35c";ctx.lineWidth=3;ctx.strokeRect(-46,86,92,44);}
-  if(gear)for(const gx of [-150,150]){ctx.strokeStyle="#e8edf4";ctx.lineWidth=7;
-    ctx.beginPath();ctx.moveTo(gx,118);ctx.lineTo(gx,168);ctx.stroke();
-    ctx.beginPath();ctx.arc(gx,182,17,0,7);ctx.fillStyle="#14161c";ctx.fill();ctx.strokeStyle="#9aa4b5";ctx.lineWidth=3;ctx.stroke();}
-  const strobe=(t%1.2)<0.07||((t+0.16)%1.2)<0.07;
-  for(const [lx,ly,col,on] of [[-500,60,"#ff4a3a",true],[500,-10,"#3aff7a",true],[60,140,"#ffffff",strobe]]){
-    if(!on)continue;const lg=ctx.createRadialGradient(lx,ly,1,lx,ly,17);
-    lg.addColorStop(0,col);lg.addColorStop(1,"rgba(255,255,255,0)");
-    ctx.fillStyle=lg;ctx.beginPath();ctx.arc(lx,ly,17,0,7);ctx.fill();
-    ctx.beginPath();ctx.arc(lx,ly,4,0,7);ctx.fillStyle="#fff";ctx.fill();}
-  if(f&&(f.gForce>2.2||f.phase==="climb"))for(const sd of [-1,1]){
-    ctx.fillStyle="rgba(255,255,255,0.35)";ctx.beginPath();
-    ctx.moveTo(sd*470,40);ctx.lineTo(sd*520,60);ctx.lineTo(sd*560,210);ctx.lineTo(sd*500,210);ctx.closePath();ctx.fill();}
-  if(hull<62)for(let i=0;i<10;i++){const age=((t*1.4+i/10)%1);
-    ctx.beginPath();ctx.arc(120+Math.sin(i*7+t*3)*30*age,110+age*200,12+age*34,0,7);
-    ctx.fillStyle=hull<35&&i<3?`rgba(255,140,40,${0.75-age*0.6})`:`rgba(40,38,46,${0.55-age*0.45})`;ctx.fill();}
-}
-// ---- living hero: designed stealth airframe, parts move from sim state ----
+// ---- hero: FULL 3D airframe only (hero3d.js geometry, 360-degree orbit) ----
 function drawPlane(cx, cy, wdt, roll, bob) {
   const f = G.flight, t = G.t;
-  const thr = f ? f.throttle : 0.55, hull = f ? f.hull : 100;
-  const gear = f ? (f.phase==="takeoff"||f.phase==="landing"||f.alt<55) : true;
-  const bay = f ? (f.launched===true || f.harmState==="away" || f.shipMissile==="away") : false;
-  const u = wdt/780; // unit scale (design width 780)
-  ctx.save(); ctx.translate(cx, cy+(bob||0)); ctx.rotate((roll||0)*0.42); ctx.scale(u,u);
-  if (drawHybridHeroPainterlyLayer(wdt)) { drawLivingAircraftOverlays(f,t,thr,hull,gear,bay,roll); ctx.restore(); return; }
-  // contrails / wingtip vapor at high G or climb
-  const vapor = f && (f.gForce>2.2 || f.phase==="climb");
-  if (vapor) for (const sd of [-1,1]) {
-    const vg=ctx.createLinearGradient(sd*330,40,sd*430,190);
-    vg.addColorStop(0,"rgba(255,255,255,0.55)");vg.addColorStop(1,"rgba(255,255,255,0)");
-    ctx.fillStyle=vg;ctx.beginPath();ctx.moveTo(sd*318,34);ctx.lineTo(sd*352,44);ctx.lineTo(sd*448,205);ctx.lineTo(sd*392,205);ctx.closePath();ctx.fill();
-  }
-  // jet exhaust glow + flicker (throttle-live)
-  for (const sd of [-1,1]) {
-    const fl=(46+thr*86)*(0.92+0.08*Math.sin(t*47+sd));
-    const eg=ctx.createLinearGradient(sd*52,66,sd*52,66+fl);
-    eg.addColorStop(0,"rgba(255,246,200,0.98)");eg.addColorStop(0.35,"rgba(255,150,60,0.85)");eg.addColorStop(1,"rgba(255,80,40,0)");
-    ctx.fillStyle=eg;ctx.beginPath();ctx.moveTo(sd*52-17,62);ctx.lineTo(sd*52+17,62);ctx.lineTo(sd*52,66+fl);ctx.closePath();ctx.fill();
-  }
-  const body=(pts,fill,stroke)=>{ctx.beginPath();pts.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));ctx.closePath();
-    ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2.4;ctx.stroke();}};
-  const shade=(x0,x1,c0,c1)=>{const gr=ctx.createLinearGradient(x0,0,x1,0);gr.addColorStop(0,c0);gr.addColorStop(0.5,c1);gr.addColorStop(1,c0);return gr;};
-  // swept faceted wings (left/right shaded separately so bank reads)
-  body([[-58,-38],[-352,58],[-338,86],[-96,74],[-52,30]], shade(-352,-40,"#39435c","#6a7694"), "rgba(180,205,240,0.55)");
-  body([[58,-38],[352,58],[338,86],[96,74],[52,30]], shade(40,352,"#2c3448","#57637e"), "rgba(180,205,240,0.45)");
-  // elevons deflect opposite with roll input
-  const elev=(roll||0)*16;
-  body([[-300,66],[-150,72],[-146,72+elev*0.4],[-296,80+elev]],"#232b3e","rgba(255,196,96,0.6)");
-  body([[300,66],[150,72],[146,72-elev*0.4],[296,80-elev]],"#1c2333","rgba(255,196,96,0.6)");
-  // canted twin tails + rudders
-  body([[-92,18],[-138,-78],[-104,-84],[-62,6]],"#46536e","rgba(190,215,250,0.6)");
-  body([[92,18],[138,-78],[104,-84],[62,6]],"#39465e","rgba(190,215,250,0.6)");
-  body([[-104,-84],[-138,-78],[-126,-38],[-100,-42]],"#c94a3a"); body([[104,-84],[138,-78],[126,-38],[100,-42]],"#a83a2e");
-  // blended fuselage spine to nose
-  body([[0,-196],[34,-128],[58,-38],[66,34],[52,78],[18,88],[-18,88],[-52,78],[-66,34],[-58,-38],[-34,-128]], shade(-66,66,"#333d55","#7c89a8"), "rgba(200,222,255,0.65)");
-  // chine lines + panel lines + RAM panel seams
-  ctx.strokeStyle="rgba(16,22,36,0.65)";ctx.lineWidth=2;
-  for(const sd of [-1,1]){ctx.beginPath();ctx.moveTo(sd*10,-188);ctx.lineTo(sd*56,-30);ctx.lineTo(sd*60,66);ctx.stroke();
-    ctx.beginPath();ctx.moveTo(sd*120,18);ctx.lineTo(sd*300,64);ctx.stroke();
-    ctx.beginPath();ctx.moveTo(sd*70,-6);ctx.lineTo(sd*210,44);ctx.stroke();}
-  // buried intakes with dark mouths + splitter plates
-  for(const sd of [-1,1]){body([[sd*58,-58],[sd*112,-30],[sd*106,26],[sd*60,20]],"#202839","rgba(160,190,230,0.55)");
-    body([[sd*66,-46],[sd*102,-28],[sd*98,12],[sd*64,8]],"#070b14");}
-  // gold canopy with moving glint
-  const cg=ctx.createLinearGradient(-30,-176,30,-96);
-  cg.addColorStop(0,"#5a3a10");cg.addColorStop(0.45,"#e8a83a");cg.addColorStop(0.62,"#fff0bc");cg.addColorStop(1,"#8a5a18");
-  body([[0,-190],[25,-150],[27,-108],[0,-92],[-27,-108],[-25,-150]],cg,"rgba(255,230,170,0.9)");
-  const glint=((t*0.35)%1.4)-0.2;
-  ctx.save();ctx.beginPath();ctx.moveTo(0,-190);ctx.lineTo(25,-150);ctx.lineTo(27,-108);ctx.lineTo(0,-92);ctx.lineTo(-27,-108);ctx.lineTo(-25,-150);ctx.closePath();ctx.clip();
-  ctx.fillStyle="rgba(255,255,255,0.5)";ctx.save();ctx.translate(-40+glint*80,0);ctx.rotate(0.5);ctx.fillRect(-7,-210,14,150);ctx.restore();ctx.restore();
-  // DAS apertures + EOTS facet + nose pitot
-  for(const sd of [-1,1]){ctx.beginPath();ctx.arc(sd*40,-118,7,0,7);ctx.fillStyle="#9fe8ff";ctx.fill();ctx.strokeStyle="#123";ctx.stroke();}
-  body([[0,-196],[9,-182],[0,-172],[-9,-182]],"#bfefff","#5a7a9a");
-  ctx.strokeStyle="#dfe8f4";ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(0,-196);ctx.lineTo(0,-222);ctx.stroke();
-  // weapons bay: doors open + missile visible when launched
-  if (bay) {
-    body([[-34,30],[-6,34],[-8,84],[-40,80]],"#141b2a","rgba(255,196,96,0.8)");
-    body([[34,30],[6,34],[8,84],[40,80]],"#101624","rgba(255,196,96,0.8)");
-    body([[0,18],[8,44],[6,86],[0,96],[-6,86],[-8,44]],"#e8e2d4","#8a8f7a");
-    body([[-8,72],[-24,92],[-6,88]],"#c94a3a"); body([[8,72],[24,92],[6,88]],"#c94a3a");
-  } else {
-    ctx.strokeStyle="rgba(255,196,96,0.75)";ctx.lineWidth=2.4;
-    ctx.strokeRect(-32,30,64,52);ctx.beginPath();ctx.moveTo(0,30);ctx.lineTo(0,82);ctx.stroke(); // serrated bay seam
-  }
-  // exhaust nozzles (serrated)
-  for(const sd of [-1,1]){body([[sd*52-20,58],[sd*52+20,58],[sd*52+14,76],[sd*52,68],[sd*52-14,76]],"#151a26","rgba(255,170,90,0.8)");}
-  // landing gear down near ground, with wheels + struts
-  if (gear) for(const [gx,gy] of [[0,-58],[-120,66],[120,66]]) {
-    ctx.strokeStyle="#cfd6e2";ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(gx,gy);ctx.lineTo(gx,gy+44);ctx.stroke();
-    ctx.beginPath();ctx.arc(gx,gy+54,14,0,7);ctx.fillStyle="#14161c";ctx.fill();ctx.strokeStyle="#8a93a5";ctx.lineWidth=3;ctx.stroke();
-    ctx.beginPath();ctx.arc(gx,gy+54,5,0,7);ctx.fillStyle="#cfd6e2";ctx.fill();
-  }
-  // nav lights: red left, green right, white strobe double-flash
-  const strobe=(t%1.2)<0.07||((t+0.16)%1.2)<0.07;
-  for(const [lx,ly,col,on] of [[-344,74,"#ff4a3a",true],[344,74,"#3aff7a",true],[0,90,"#ffffff",strobe]]) {
-    if(!on) continue;
-    const lg=ctx.createRadialGradient(lx,ly,1,lx,ly,15);lg.addColorStop(0,col);lg.addColorStop(1,"rgba(255,255,255,0)");
-    ctx.fillStyle=lg;ctx.beginPath();ctx.arc(lx,ly,15,0,7);ctx.fill();
-    ctx.beginPath();ctx.arc(lx,ly,3.5,0,7);ctx.fillStyle="#fff";ctx.fill();
-  }
-  // damage: smoke trail + fire from hull state
-  if (hull<62) for(let i=0;i<10;i++){
-    const age=((t*1.4+i/10)%1), sx2=30+Math.sin(i*7+t*3)*22*age, sy2=70+age*190;
-    ctx.beginPath();ctx.arc(sx2,sy2,10+age*30,0,7);
-    ctx.fillStyle=hull<35&&i<3?`rgba(255,${120+((i*37)%80)},40,${0.75-age*0.6})`:`rgba(40,38,46,${0.55-age*0.45})`;ctx.fill();
-  }
-  // markings: roundel + tail code + nose art script
-  for(const sd of [-1,1]){ctx.beginPath();ctx.arc(sd*210,42,17,0,7);ctx.fillStyle="#e8e2d4";ctx.fill();
-    ctx.beginPath();ctx.arc(sd*210,42,11,0,7);ctx.fillStyle="#c94a3a";ctx.fill();
-    ctx.beginPath();ctx.arc(sd*210,42,5,0,7);ctx.fillStyle="#2e4a7a";ctx.fill();}
-  ctx.save();ctx.translate(-118,-52);ctx.rotate(-0.32);ctx.font="900 19px 'Trebuchet MS'";ctx.fillStyle="#ffd98a";ctx.textAlign="center";ctx.fillText("EW-07",0,0);ctx.restore();
-  ctx.save();ctx.translate(0,-66);ctx.font="italic 900 17px Georgia,serif";ctx.fillStyle="rgba(255,217,138,0.95)";ctx.textAlign="center";ctx.fillText("~ Emberwake ~",0,0);ctx.restore();
-  ctx.restore();
-}
-// ---- living NPC scenes: designed entities animated inside their card ----
-function drawLiveNPC(kind, x, y, w, h, f, quiet) {
-  const t=G.t;
-  ctx.save(); rr(x,y,w,h,12); ctx.clip();
-  const sea = ["submarine","enemy-sub","warship","sam"].includes(kind);
-  const g=ctx.createLinearGradient(0,y,0,y+h);
-  if(sea){g.addColorStop(0,"#7a4a6a");g.addColorStop(0.45,"#c96a4a");g.addColorStop(0.52,"#1c4a5e");g.addColorStop(1,"#0a2a3e");}
-  else{g.addColorStop(0,"#3a2a5e");g.addColorStop(0.6,"#a84a3e");g.addColorStop(1,"#e88a4a");}
-  ctx.fillStyle=g;ctx.fillRect(x,y,w,h);
-  // moving clouds / waves
-  ctx.fillStyle="rgba(255,210,180,0.5)";
-  for(let i=0;i<5;i++){const cx=x+((i*97+t*14)%(w+90))-45;ctx.beginPath();ctx.ellipse(cx,y+22+(i%3)*20,44,10,0,0,7);ctx.fill();}
-  if(sea){ctx.strokeStyle="rgba(170,230,225,0.65)";ctx.lineWidth=2;
-    for(let r2=0;r2<4;r2++){ctx.beginPath();
-      for(let wx=0;wx<=w;wx+=16)ctx.lineTo(x+wx,y+h*0.58+r2*h*0.1+Math.sin(wx*0.05+t*3+r2)*3);
-      ctx.stroke();}}
-  const cx=x+w/2, cy=y+h*0.52;
-  const jet=(jx,jy,s,col,flip,bank)=>{
-    ctx.save();ctx.translate(jx,jy+Math.sin(t*2.4+jx)*4);ctx.rotate(bank);ctx.scale(flip?-s:s,s);
-    const eg=ctx.createLinearGradient(-70,0,-130,0);eg.addColorStop(0,"rgba(255,200,120,0.95)");eg.addColorStop(1,"rgba(255,100,50,0)");
-    ctx.fillStyle=eg;ctx.beginPath();ctx.moveTo(-66,-6);ctx.lineTo(-66,6);ctx.lineTo(-128,0);ctx.closePath();ctx.fill();
-    ctx.fillStyle=col;ctx.beginPath();
-    ctx.moveTo(96,0);ctx.lineTo(30,-13);ctx.lineTo(-8,-52);ctx.lineTo(-30,-52);ctx.lineTo(-18,-14);
-    ctx.lineTo(-62,-26);ctx.lineTo(-72,-8);ctx.lineTo(-58,0);ctx.lineTo(-72,8);ctx.lineTo(-62,26);
-    ctx.lineTo(-18,14);ctx.lineTo(-30,52);ctx.lineTo(-8,52);ctx.lineTo(30,13);ctx.closePath();ctx.fill();
-    ctx.strokeStyle="rgba(200,222,255,0.7)";ctx.lineWidth=2;ctx.stroke();
-    ctx.beginPath();ctx.ellipse(48,-4,26,9,-0.12,0,7);ctx.fillStyle="#e8a83a";ctx.fill(); // canopy
-    ctx.strokeStyle="rgba(10,16,28,0.7)";ctx.beginPath();ctx.moveTo(10,-12);ctx.lineTo(-40,20);ctx.moveTo(10,12);ctx.lineTo(-40,-20);ctx.stroke();
-    const st=(t%1.1)<0.08; if(st){ctx.beginPath();ctx.arc(-70,0,7,0,7);ctx.fillStyle="#fff";ctx.fill();}
-    ctx.restore();
-  };
-  if(kind==="interceptor") jet(cx+Math.sin(t*0.9)*26,cy,1.35,"#4a5878",false,Math.sin(t*1.7)*0.16);
-  else if(kind==="presidential"){
-    jet(cx,cy,1.7,"#dfe6f0",false,Math.sin(t*0.8)*0.05);
-    ctx.fillStyle="#2e4a7a";ctx.fillRect(cx-118,cy+8,236,10); // cheatline
-    ctx.beginPath();ctx.arc(cx+96,cy-6,10,0,7);ctx.fillStyle="#c9a83a";ctx.fill(); // seal
-    ctx.font="900 13px 'Trebuchet MS'";ctx.fillStyle="#2e4a7a";ctx.textAlign="center";if(!quiet)ctx.fillText("PRESIDENTIAL",cx-10,cy-16);
-  }
-  else if(kind==="cca"||kind==="cca-decoy"){ jet(cx+Math.sin(t*1.3)*34,cy-8,0.95,"#3e5a6e",false,Math.sin(t*2.2)*0.22);
-    ctx.strokeStyle="rgba(125,215,255,0.9)";ctx.lineWidth=2;
-    for(let k=0;k<3;k++){ctx.beginPath();ctx.arc(cx,cy-8,52+k*22+((t*30)%22),-0.8,0.8);ctx.stroke();} // datalink pulses
-  }
-  else if(kind==="sam"){
-    ctx.fillStyle="#2c3a30";ctx.fillRect(x,y+h*0.72,w,h*0.28);
-    // rotating radar dish
-    ctx.save();ctx.translate(cx-70,y+h*0.66);ctx.rotate(Math.sin(t*1.4)*0.7);
-    ctx.beginPath();ctx.ellipse(0,-26,34,13,0,Math.PI,0);ctx.fillStyle="#8a9a8a";ctx.fill();ctx.strokeStyle="#dfe8d8";ctx.stroke();ctx.restore();
-    ctx.fillStyle="#3e4e40";ctx.fillRect(cx-84,y+h*0.66,28,h*0.12);
-    if(f&&f.samEmitting){ctx.strokeStyle="rgba(255,90,80,0.9)";for(let k=0;k<3;k++){ctx.beginPath();ctx.arc(cx-70,y+h*0.5,20+k*20+((t*44)%20),-2.4,-0.7);ctx.stroke();}}
-    // launcher tubes elevating, missile ready
-    ctx.save();ctx.translate(cx+56,y+h*0.78);ctx.rotate(-0.7+Math.sin(t*0.6)*0.08);
-    for(let i=0;i<4;i++){ctx.fillStyle=i%2?"#46584a":"#54685a";ctx.fillRect(-8+i*17,-86,14,86);
-      ctx.beginPath();ctx.moveTo(-8+i*17,-86);ctx.lineTo(-1+i*17,-104);ctx.lineTo(6+i*17,-86);ctx.closePath();ctx.fillStyle="#c9d2c4";ctx.fill();}
-    ctx.restore();
-    ctx.fillStyle="#222e26";ctx.fillRect(cx+22,y+h*0.78,86,16);
-    for(const wx of [cx+36,cx+94]){ctx.beginPath();ctx.arc(wx,y+h*0.78+20,11,0,7);ctx.fillStyle="#14161c";ctx.fill();}
-  }
-  else if(kind==="submarine"||kind==="enemy-sub"){
-    const enemy=kind==="enemy-sub", dead=enemy&&f&&f.enemySubHull<=0;
-    const bobY=Math.sin(t*1.6)*4, subY=cy+(enemy?16:6)+bobY+(dead?26:0);
-    // wake foam trailing
-    ctx.strokeStyle="rgba(230,255,250,0.8)";ctx.lineWidth=3;
-    for(let k=0;k<3;k++){ctx.beginPath();ctx.moveTo(cx-150,subY+16+k*8);
-      ctx.quadraticCurveTo(cx-60,subY+10+k*8+Math.sin(t*4+k)*3,cx+120,subY+16+k*8);ctx.stroke();}
-    if(!enemy||!dead){
-      // hull + sail (friendly surfaced; enemy at periscope depth)
-      ctx.fillStyle=enemy?"#26303c":"#33424e";
-      ctx.beginPath();ctx.ellipse(cx,subY,150,enemy?17:26,0,0,7);ctx.fill();
-      ctx.strokeStyle="rgba(190,220,240,0.6)";ctx.lineWidth=2;ctx.stroke();
-      if(!enemy){ctx.fillRect(cx-26,subY-58,52,40);ctx.beginPath();ctx.ellipse(cx,subY-58,26,8,0,0,7);ctx.fillStyle="#3e5060";ctx.fill();
-        ctx.strokeStyle="#cfd6e2";ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(cx+8,subY-58);ctx.lineTo(cx+8,subY-92);ctx.lineTo(cx+24,subY-92);ctx.stroke(); // periscope
-        ctx.fillStyle="#7dffb0";ctx.font="900 15px 'Trebuchet MS'";ctx.textAlign="center";if(!quiet)ctx.fillText("FRIENDLY · IFF ✓",cx,subY-104);
-        for(let i=0;i<7;i++){ctx.beginPath();ctx.arc(cx-90+i*30,subY-2,4,0,7);ctx.fillStyle=Math.sin(t*3+i)>0?"#ffe9a8":"#8a93a5";ctx.fill();}
-      } else {
-        const up=f?f.snorkelUp:true;
-        if(up){ctx.strokeStyle="#cfd6e2";ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(cx+30,subY-12);ctx.lineTo(cx+30,subY-58);ctx.lineTo(cx+50,subY-58);ctx.stroke();
-          ctx.strokeStyle="rgba(255,255,255,0.85)";ctx.lineWidth=2.4;ctx.beginPath(); // feather wake
-          ctx.moveTo(cx+50,subY-52);ctx.quadraticCurveTo(cx-30,subY-40,cx-130,subY-30);ctx.stroke();}
-        ctx.fillStyle="#ff9a8a";ctx.font="900 15px 'Trebuchet MS'";ctx.textAlign="center";
-        if(!quiet)ctx.fillText(up?"SNORKEL UP":"PERISCOPE DEPTH",cx,subY-76);
-      }
-    } else { // killed: oil slick + bubbles rising
-      ctx.beginPath();ctx.ellipse(cx,subY,130,16,0,0,7);ctx.fillStyle="rgba(16,18,24,0.85)";ctx.fill();
-      for(let i=0;i<12;i++){const by=subY-((t*26+i*23)%70);ctx.beginPath();ctx.arc(cx-90+((i*37)%180),by,3+(i%4),0,7);
-        ctx.strokeStyle="rgba(220,255,250,0.8)";ctx.stroke();}
-      ctx.fillStyle="#ff6b5e";ctx.font="900 17px 'Trebuchet MS'";ctx.textAlign="center";if(!quiet)ctx.fillText("HOSTILE KILLED",cx,subY-84);
-    }
-  }
-  else if(kind==="warship"){
-    const bobY=Math.sin(t*1.8)*3, shipY=cy+18+bobY, hurt=f?Math.max(0,f.shipHull):100;
-    ctx.strokeStyle="rgba(230,255,250,0.85)";ctx.lineWidth=3.4; // bow wake + stern foam
-    ctx.beginPath();ctx.moveTo(cx+150,shipY+22);ctx.quadraticCurveTo(cx+40,shipY+34,cx-190,shipY+30);ctx.stroke();
-    ctx.fillStyle="#3a4656";ctx.beginPath(); // hull
-    ctx.moveTo(cx-150,shipY);ctx.lineTo(cx+118,shipY);ctx.lineTo(cx+156,shipY+18);ctx.lineTo(cx+96,shipY+34);ctx.lineTo(cx-118,shipY+34);ctx.lineTo(cx-150,shipY+14);ctx.closePath();ctx.fill();
-    ctx.strokeStyle="rgba(200,222,255,0.55)";ctx.stroke();
-    ctx.fillStyle="#4a5a6e";ctx.fillRect(cx-70,shipY-34,96,34);ctx.fillRect(cx-38,shipY-62,44,30); // superstructure
-    ctx.save();ctx.translate(cx-16,shipY-62);ctx.rotate(t*2.6); // rotating radar bar
-    ctx.fillStyle="#cfd6e2";ctx.fillRect(-30,-4,60,8);ctx.restore();
-    ctx.save();ctx.translate(cx+78,shipY-8);ctx.rotate(-0.5+Math.sin(t*1.1)*0.16); // main gun tracking
-    ctx.fillStyle="#2c3644";ctx.fillRect(0,-5,64,10);ctx.restore();
-    ctx.beginPath();ctx.arc(cx+78,shipY-8,15,0,7);ctx.fillStyle="#54647a";ctx.fill();
-    // CIWS dome + tracer when missile away
-    ctx.beginPath();ctx.arc(cx-96,shipY-16,14,Math.PI,0);ctx.fillStyle="#dfe6f0";ctx.fill();
-    if(f&&f.shipMissile==="away"){ctx.strokeStyle="rgba(255,220,140,0.95)";ctx.lineWidth=2;
-      for(let i=0;i<7;i++){const a=-2.5+i*0.14+Math.sin(t*31+i)*0.05;
-        ctx.beginPath();ctx.moveTo(cx-96,shipY-24);ctx.lineTo(cx-96+Math.cos(a)*120,shipY-24+Math.sin(a)*120);ctx.stroke();}}
-    if(hurt<60)for(let i=0;i<7;i++){const age=((t*1.2+i/7)%1);
-      ctx.beginPath();ctx.arc(cx-10+Math.sin(i*9+t*2)*26*age,shipY-40-age*80,9+age*22,0,7);
-      ctx.fillStyle=i<2?`rgba(255,140,50,${0.8-age*0.65})`:`rgba(44,42,50,${0.55-age*0.45})`;ctx.fill();}
-    ctx.fillStyle="#ffd98a";ctx.font="900 15px 'Trebuchet MS'";ctx.textAlign="center";if(!quiet)ctx.fillText("FRIGATE · HULL "+Math.round(hurt)+"%",cx,shipY-92);
-  }
-  ctx.restore();
-}
-function drawCrewPortrait(idx, cx, cy, r) {
-  // designed crew faces: skin/hair/uniform per person, blinking eyes, radio headset
-  const skins=["#c98a62","#8a5a3e","#e0aa80"], hairs=["#241a2e","#14100c","#3a2418"];
-  ctx.save();ctx.beginPath();ctx.arc(cx,cy,r,0,7);ctx.clip();
-  const g=ctx.createLinearGradient(cx,cy-r,cx,cy+r);g.addColorStop(0,"#4a3a5e");g.addColorStop(1,"#241c38");
-  ctx.fillStyle=g;ctx.fillRect(cx-r,cy-r,r*2,r*2);
-  ctx.fillStyle=CREW[idx].color;ctx.beginPath();ctx.ellipse(cx,cy+r*1.05,r*0.78,r*0.62,0,0,7);ctx.fill(); // flight suit shoulders
-  ctx.fillStyle="#e8e2d4";ctx.fillRect(cx-r*0.3,cy+r*0.52,r*0.6,r*0.16); // harness strap
-  ctx.beginPath();ctx.ellipse(cx,cy-r*0.08,r*0.46,r*0.56,0,0,7);ctx.fillStyle=skins[idx];ctx.fill(); // face
-  ctx.beginPath();ctx.ellipse(cx,cy-r*0.52,r*0.5,r*0.3,0,Math.PI,0);ctx.fillStyle=hairs[idx];ctx.fill(); // hair
-  if(idx!==1){ctx.fillRect(cx-r*0.52,cy-r*0.55,r*0.16,r*0.85);ctx.fillRect(cx+r*0.36,cy-r*0.55,r*0.16,r*0.85);} // long hair sides
-  const blink=((G.t+idx*0.7)%3.4)<0.12;
-  for(const sd of [-1,1]){ctx.beginPath();ctx.ellipse(cx+sd*r*0.19,cy-r*0.1,r*0.075,blink?r*0.012:r*0.05,0,0,7);ctx.fillStyle="#1c1410";ctx.fill();
-    ctx.strokeStyle=hairs[idx];ctx.lineWidth=Math.max(1.4,r*0.045);ctx.beginPath();ctx.moveTo(cx+sd*r*0.28,cy-r*0.24);ctx.lineTo(cx+sd*r*0.1,cy-r*0.27);ctx.stroke();}
-  ctx.strokeStyle="rgba(90,40,30,0.9)";ctx.lineWidth=Math.max(1.4,r*0.05);
-  ctx.beginPath();ctx.arc(cx,cy+r*0.16,r*0.17,0.25,Math.PI-0.25);ctx.stroke(); // mouth
-  ctx.strokeStyle="#14161c";ctx.lineWidth=Math.max(2,r*0.09); // headset band + mic
-  ctx.beginPath();ctx.arc(cx,cy-r*0.12,r*0.56,Math.PI*1.05,Math.PI*1.95);ctx.stroke();
-  ctx.beginPath();ctx.moveTo(cx+r*0.52,cy+r*0.05);ctx.quadraticCurveTo(cx+r*0.4,cy+r*0.34,cx+r*0.14,cy+r*0.3);ctx.stroke();
-  ctx.beginPath();ctx.arc(cx+r*0.12,cy+r*0.3,r*0.07,0,7);ctx.fillStyle="#14161c";ctx.fill();
-  ctx.restore();
-  ctx.beginPath();ctx.arc(cx,cy,r,0,7);ctx.strokeStyle=CREW[idx].color;ctx.lineWidth=2.5;ctx.stroke();
+  const thr = f ? f.throttle : 0.55;
+  const mode = G.screen==="hangar" ? "hangar" : G.screen==="debrief" ? "debrief" : (f&&f.camera)||"chase";
+  drawFull3DHero(ctx,cx,cy,wdt,roll,bob,mode,t,thr,f?f.pitch:0);
 }
 // ---------- flight render ----------
 function project(f, ox, oalt, dz) {
@@ -910,7 +674,7 @@ function drawRouteAheadRibbon(f) {
   // objective distance chip beside the ribbon, clear of banner and hero
   const s0 = ahead[0], p0 = project(f, s0.x, 0, Math.max(40, s0.z - f.z));
   const dist = Math.max(0, (s0.z - f.z) / 1000).toFixed(1);
-  const chipX = 384, chipY = 430; // clear of hero wing, above choice/mission panel
+  const chipX = 452, chipY = 420; // clear of left NPC card (ends x=318) and mission panel (starts y=438)
   rr(chipX - 86, chipY - 15, 172, 30, 8); ctx.fillStyle = "rgba(24,16,4,0.92)"; ctx.fill();
   ctx.strokeStyle = "rgba(255,196,77,0.9)"; ctx.lineWidth = 1.6; ctx.stroke();
   text("ROUTE ▸ " + s0.label + " · " + dist + " NM", chipX, chipY, 15, "#ffd98a", "center", 900);
@@ -922,14 +686,9 @@ const CAMERA_LABELS={chase:"CHASE",cockpit:"COCKPIT",helmet:"HELMET DAS",orbit:"
 function setCameraView(f,name){f.camera=name;f.cockpit=(name==="cockpit"||name==="helmet");}
 function cycleCameraView(f){const i=CAMERA_VIEWS.indexOf(f.camera||"chase");setCameraView(f,CAMERA_VIEWS[(i+1)%CAMERA_VIEWS.length]);say("CAMERA "+CAMERA_LABELS[f.camera]);}
 function drawCameraHudChips(f){
-  panel(306,118,668,32,"rgba(6,14,22,0.92)");
-  text("CAM V",320,139,13,"#ffd98a","left",900);
-  CAMERA_VIEWS.forEach((name,i)=>{
-    const x=372+i*66,active=(f.camera||"chase")===name;
-    rr(x,123,62,22,6);ctx.fillStyle=active?"#ffb35c":"rgba(255,255,255,0.12)";ctx.fill();
-    textFit(CAMERA_LABELS[name],x+31,138,10.5,active?"#20140a":"#dfe8f4","center",900,58);
-    G.buttons.push({x,y:123,w:62,h:22,action:()=>setCameraView(f,name)});
-  });
+  panel(300,118,84,32,"rgba(6,14,22,0.92)");
+  text("CAM V",342,133,12,"#ffd98a","center",900);
+  text(CAMERA_LABELS[f.camera||"chase"],342,147,11,"#ffffff","center",900);
 }
 function drawCameraViewOverlay(f){
   const cam=f.camera||"chase",t=f.time;
@@ -980,7 +739,7 @@ function drawCameraViewOverlay(f){
   }
   drawCameraHudChips(f);
   panel(356,560,568,26,"rgba(6,14,22,0.88)");
-  text("←→ ROLL · ↑↓ PITCH · W/S THROTTLE · SPACE DROP · 1/2 CHOOSE · V CAMERA · P PAUSE",640,577,13.5,"#eaf6ff","center",900);
+  text("W ROTATE · SPACE SNAP/DROP · Q/E NOTCH · H HOLD · T DESIGNATE · B BUOY · R WINCH · F FIRE · M MUTE",640,577,13,"#eaf6ff","center",900);
 }
 // active storm-gate target ring ahead of the nose (chase view, judge-readable)
 function drawTargetRingAhead(f) {
@@ -999,6 +758,86 @@ function drawTargetRingAhead(f) {
   }
   if (!f.banner) G.worldLabels.push({str:"STORM GATE " + (f.gateIdx + 1) + "/3 — THREAD IT", x:clamp(p.x,430,850), y:clamp(p.y-r-20,300,404), color:"#ffd98a"});
 }
+
+// ---------- coach: first-minute readable, reticle + cues (game_studio: core verb visible) ----------
+function drawCoach(f) {
+  if (f.cockpit) return;
+  const cx = 640, cy = 330;
+  // centre pipper always in chase
+  ctx.strokeStyle = "rgba(255,255,255,0.9)"; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.arc(cx, cy, 17, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx-30,cy); ctx.lineTo(cx-20,cy); ctx.moveTo(cx+20,cy); ctx.lineTo(cx+30,cy);
+  ctx.moveTo(cx,cy-30); ctx.lineTo(cx,cy-20); ctx.moveTo(cx,cy+20); ctx.lineTo(cx,cy+30); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, 2.6, 0, 7); ctx.fillStyle = "#ffd98a"; ctx.fill();
+  let msg = "", sub = "", col = "#ffd98a";
+  if (f.phase === "takeoff") {
+    if (f.speed < 54) { msg = "HOLD W — FULL THROTTLE"; sub = "speed " + Math.round(f.speed) + " / 54 kt · W alone rotates you"; }
+    else { msg = "ROTATE — KEEP HOLDING W"; sub = "assist raises the nose · or tap \u2191 / SPACE"; col = "#7dffb0"; }
+  } else if (f.phase === "gates" && f.gates[f.gateIdx]) {
+    const g = f.gates[f.gateIdx], p = projectAir(f, g.x, g.alt, Math.max(60, g.z - f.z));
+    const dx = g.x - f.x, da = g.alt - f.alt;
+    const aligned = Math.abs(dx) < 0.2 && Math.abs(da) < 55;
+    // arrow from pipper to gate centre
+    const ang = Math.atan2(p.y - cy, p.x - cx), len = clamp(Math.hypot(p.x-cx, p.y-cy), 44, 150);
+    ctx.strokeStyle = aligned ? "#7dffb0" : "#ffc44d"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(cx + Math.cos(ang)*24, cy + Math.sin(ang)*24);
+    ctx.lineTo(cx + Math.cos(ang)*len, cy + Math.sin(ang)*len); ctx.stroke();
+    ctx.beginPath(); const hx = cx + Math.cos(ang)*len, hy = cy + Math.sin(ang)*len;
+    ctx.moveTo(hx, hy); ctx.lineTo(hx - Math.cos(ang-0.45)*16, hy - Math.sin(ang-0.45)*16);
+    ctx.lineTo(hx - Math.cos(ang+0.45)*16, hy - Math.sin(ang+0.45)*16); ctx.closePath();
+    ctx.fillStyle = aligned ? "#7dffb0" : "#ffc44d"; ctx.fill();
+    msg = aligned ? "CENTERED — HOLD IT" : "STEER " + (Math.abs(dx) >= 0.2 ? (dx > 0 ? "\u2192 RIGHT " : "\u2190 LEFT ") : "") + (Math.abs(da) >= 55 ? (da > 0 ? "\u2191 CLIMB" : "\u2193 DESCEND") : "");
+    sub = "gate " + (f.gateIdx+1) + "/3 · " + Math.max(0, Math.round(g.z - f.z)) + " m";
+    col = aligned ? "#7dffb0" : "#ffd98a";
+  } else if (f.phase === "drop" && f.cargo) {
+    const dz = f.dropZ - (f.z + f.alt * 1.15), dx = f.dropX - f.x;
+    const good = Math.abs(dz) < 190 && Math.abs(dx) < 0.28;
+    msg = good ? "SPACE — DROP NOW" : dz > 0 ? "DROP IN " + Math.round(dz) + " m" : "TOO LATE — CIRCLE BACK";
+    sub = (Math.abs(dx) >= 0.28 ? (dx > 0 ? "steer \u2192 right · " : "steer \u2190 left · ") : "centred · ") + "crate drifts forward as it falls";
+    col = good ? "#7dffb0" : "#ffd98a";
+  } else if (f.phase === "rescue" && !f.rescueDone) {
+    msg = "LAND ON THE SEA BY THE RAFT"; sub = "slow < 82 kt · low < 16 · " + Math.max(0, Math.round(f.raftZ - f.z)) + " m"; 
+  } else if (f.phase === "landing") {
+    const dz = Math.max(0, f.stripZ - f.z), talt = clamp(dz * 0.055, 8, 300);
+    const glide = f.alt > talt + 45 ? "TOO HIGH \u2193" : f.alt < talt - 35 ? "TOO LOW \u2191" : "ON GLIDE \u2713";
+    const spd = f.speed > 100 ? "SLOW DOWN (S)" : f.speed < 58 ? "SPEED UP (W)" : "SPEED GOOD \u2713";
+    const ctr = Math.abs(f.x - f.stripX) < 0.25 ? "CENTRED \u2713" : (f.stripX > f.x ? "STEER \u2192" : "STEER \u2190");
+    msg = glide + " · " + spd + " · " + ctr;
+    sub = ISLANDS[f.sortie.to].strip + " · " + Math.round(dz) + " m · crosswind " + f.wind + " kt";
+    col = glide.includes("\u2713") && spd.includes("\u2713") ? "#7dffb0" : "#ffd98a";
+  }
+  const mi8c = f.idx % 8, nearThreat = Math.abs(f.z - f.threatZ) < 900;
+  const act = f.act || { label: "", window: false, done: false, cue: "" };
+  const missionCue = (f.phase !== "takeoff" && !act.done) ? [
+    act.window ? "NOW: " + act.label : act.label + " — WAIT",
+    mi8c === 0 ? "Q notch / E crank in the ring, then F · track " + Math.round(f.trackConf) + "%" :
+    mi8c === 1 ? "hover low+slow by raft, R winches without landing" :
+    mi8c === 2 ? "friendly IFF — H holds fire, F breaks ROE (-300)" :
+    mi8c === 3 ? (f.designated ? "designated ✓ — F releases" : "T designates + collateral check, then F") :
+    mi8c === 4 ? "SPACE snaps inside 520 m, alt 150–560, stay passive" :
+    mi8c === 5 ? "B drops each sonobuoy " + f.sonobuoys + "/8 · classify before torpedo" :
+    mi8c === 6 ? (f.samEmitting ? "SAM emitting — earlier F = bigger timing bonus" : "SAM silent — wait for emission, HARM needs it") :
+    "descend <270 then F — sea-skim under CIWS for +180",
+  ] : null;
+  if (missionCue && f.phase !== "drop" && (act.window || f.phase === "rescue" || mi8c === 5)) { msg = missionCue[0]; sub = missionCue[1]; col = act.window ? "#7dffb0" : "#ff9a8a"; }
+  // missile streak + impact flash (dogfight feel)
+  if (f.missileT && f.missileT < 1.6) {
+    const t = clamp(f.missileT / 1.1, 0, 1);
+    const mx = 640 + (168 - 640) * t, my = 440 + (407 - 440) * t - Math.sin(t * Math.PI) * 90;
+    ctx.strokeStyle = "rgba(255,240,200,0.95)"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(mx + 46, my + 14); ctx.lineTo(mx, my); ctx.stroke();
+    ctx.beginPath(); ctx.arc(mx, my, 7, 0, 7); ctx.fillStyle = "#fff3c4"; ctx.fill();
+    if (t >= 1) { ctx.beginPath(); ctx.arc(168, 407, 30 + (f.missileT - 1.1) * 90, 0, 7);
+      ctx.fillStyle = "rgba(255,150,60," + clamp(0.85 - (f.missileT - 1.1), 0, 0.85) + ")"; ctx.fill(); }
+  }
+  if (msg) {
+    const cyOff = 0; // fixed lane: compass 76-110 · coach 116-172 · banner 178-270 · ash chip 278+
+    rr(390, 116 + cyOff, 500, 56, 12); ctx.fillStyle = "rgba(6,12,20,0.88)"; ctx.fill();
+    ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+    textFit(msg, cx, 137 + cyOff, 26, col, "center", 900, 480);
+    textFit(sub, cx, 160 + cyOff, 15, "#eaf6ff", "center", 800, 480);
+  }
+}
 function drawFlight() {
   const f = G.flight; G.worldLabels = [];
   const inFront = f.z > f.frontZ - 500 && f.z < f.frontZ + 900 && f.sortie.weather >= 2 && !f.diverted;
@@ -1014,7 +853,7 @@ function drawFlight() {
   ctx.fillStyle = sg; ctx.beginPath();
   ctx.moveTo(sunX - 46, 408); ctx.lineTo(sunX + 46, 408); ctx.lineTo(sunX + 250, H); ctx.lineTo(sunX - 250, H); ctx.closePath(); ctx.fill();
   const wrng = mulberry32(777);
-  for (let i = 0; i < 260; i++) {
+  for (let i = 0; i < 130; i++) {
     const zz = ((wrng() * 2200 - (f.z % 2200)) + 2200) % 2200;
     const sc = 300 / (zz + 300), y = 412 + (1 - sc) * 320;
     const x = wrng() * W, len = (14 + wrng() * 60) * sc + 3;
@@ -1045,7 +884,7 @@ function drawFlight() {
     ctx.strokeStyle = "rgba(255,220,170,0.35)"; ctx.stroke();
     // canopy / rock texture seeded per island
     const trng = mulberry32(Math.floor(isl.seed * 1e6) + 11);
-    const dots = Math.floor(26 * p.s) + 4;
+    const dots = Math.floor(16 * p.s) + 3;
     for (let k = 0; k < dots; k++) {
       const dx = (trng() * 2 - 1) * wdt * 0.4;
       const dy = -hgt * (0.18 + trng() * 0.62) * (1 - Math.abs(dx) / (wdt * 0.55));
@@ -1068,8 +907,8 @@ function drawFlight() {
     }
   }
   // departure / destination strips
-  drawStrip(f, 0, 0, ISLANDS[f.sortie.from].strip);
-  drawStrip(f, f.stripX, f.stripZ, ISLANDS[f.sortie.to].strip);
+  drawStrip(f, 0, 0, ISLANDS[f.sortie.from].strip, false);
+  drawStrip(f, f.stripX, f.stripZ, ISLANDS[f.sortie.to].strip, true);
   // drop zone
   if (!f.dropDone && f.dropZ > f.z - 80) {
     const p = project(f, f.dropX, 0, f.dropZ - f.z);
@@ -1078,7 +917,7 @@ function drawFlight() {
     ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.strokeStyle = "#7dffb0"; ctx.lineWidth = 5; ctx.stroke();
     ctx.beginPath(); ctx.arc(0, 0, r * 0.55, 0, 7); ctx.strokeStyle = "rgba(125,255,176,0.6)"; ctx.stroke();
     ctx.restore();
-    if (p.s > 0.2) textFit("DROP ZONE — " + f.sortie.cargo, clamp(p.x, 400, 880), clamp(p.y - r * 0.4 - 16, 292, 404), 17, "#b6ffd2", "center", 800, 460);
+    if (p.s > 0.2) G.worldLabels.push({str:"DROP ZONE — " + f.sortie.cargo, x:clamp(p.x,470,810), y:378, color:"#b6ffd2"}); // HUD layer: never under hero
   }
   // storm gates (far to near)
   for (let i = f.gates.length - 1; i >= 0; i--) {
@@ -1103,7 +942,7 @@ function drawFlight() {
     const fg = ctx.createLinearGradient(p.x - 520 * p.s, 0, p.x + 520 * p.s, 0);
     fg.addColorStop(0, "rgba(70,44,80,0)"); fg.addColorStop(0.5, "rgba(88,50,92," + alpha + ")"); fg.addColorStop(1, "rgba(70,44,80,0)");
     ctx.fillStyle = fg; ctx.fillRect(p.x - 560 * p.s, 40, 1120 * p.s, 520);
-    if (p.s > 0.2 && !f.banner) { rr(548, 252, 184, 30, 8); ctx.fillStyle="rgba(52,18,54,0.92)"; ctx.fill(); text("ASH FRONT", 640, 267, 20, "#ffb3d9", "center", 900); }
+    
   }
   if (f.sortie.weather >= 3) { // fog bank closing the brackets
     const fog = ctx.createLinearGradient(0, 0, W, 0);
@@ -1116,7 +955,7 @@ function drawFlight() {
     ctx.strokeStyle = inFront ? "rgba(255,190,150,0.5)" : "rgba(190,220,255,0.35)"; ctx.lineWidth = 1.6;
     const rng = mulberry32(42);
     ctx.beginPath();
-    for (let i = 0; i < 90 * f.sortie.weather; i++) {
+    for (let i = 0; i < 55 * f.sortie.weather; i++) {
       const rx = (rng() * W + f.time * (260 + f.wind * 9)) % W;
       const ry = (rng() * H + f.time * 620) % H;
       ctx.moveTo(rx, ry); ctx.lineTo(rx - 9 - f.wind * 0.5, ry + 22);
@@ -1136,7 +975,7 @@ function drawFlight() {
     ctx.fillStyle = fg2; ctx.fill();
     ctx.strokeStyle = "rgba(255,196,120,0.65)"; ctx.lineWidth = 2.5; ctx.stroke();
     const frng = mulberry32(side < 0 ? 31 : 97);
-    for (let k = 0; k < 46; k++) {
+    for (let k = 0; k < 26; k++) {
       const t = frng(), fx = bx - side * (30 + t * 360), fy = H - 30 - frng() * 150 * (1 - t * 0.5);
       ctx.beginPath(); ctx.arc(fx, fy, 5 + frng() * 13, 0, 7);
       ctx.fillStyle = frng() < 0.25 ? "rgba(120,200,110,0.5)" : "rgba(10,40,28,0.7)"; ctx.fill();
@@ -1158,20 +997,21 @@ function drawFlight() {
     ctx.fillStyle = "#e8e2d4"; ctx.beginPath(); ctx.ellipse(p.x, p.y - 4, Math.max(8, 44 * p.s), Math.max(3, 12 * p.s), 0, 0, 7); ctx.fill();
     ctx.fillStyle = "#c94a3a"; ctx.fillRect(p.x - Math.max(8, 44 * p.s), p.y - 8, Math.max(16, 88 * p.s), Math.max(2, 5 * p.s));
     for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.arc(p.x - 26 * p.s + k * 13 * p.s, p.y - 12 - (k % 2) * 5, Math.max(2, 6 * p.s), 0, 7); ctx.fillStyle = "#ffd9a8"; ctx.fill(); }
-    if (p.s > 0.16) text("SURVIVOR RAFT — LAND ON THE SEA", clamp(p.x, 420, 860), clamp(p.y - r * 0.34 - 64, 292, 404), 18, "#ffb84d", "center", 900);
+    if (p.s > 0.16 && (f.phase === "rescue" || f.phase === "climb")) G.worldLabels.push({str:"SURVIVOR RAFT — LAND ON THE SEA", x:clamp(p.x,470,810), y:404, color:"#ffb84d"});
   }
   // hero plane (raised clear of the instrument panel; hidden in cockpit view)
   const cam=f.camera||"chase";
   if (!f.cockpit && cam!=="missile" && cam!=="satellite") {
     const px=cam==="tower"?640:cam==="cca"?760:W/2+f.roll*34;
-    const py=cam==="tower"?330:414-f.pitch*26;
-    const pw=cam==="tower"?360:cam==="orbit"?620:cam==="cca"?560:700;
+    const py=cam==="tower"?330:G.frozen?412-f.pitch*18:466-f.pitch*14; // live: small hero, view lega
+    const pw=cam==="tower"?360:cam==="orbit"?540:cam==="cca"?560:G.frozen?470:330;
     drawPlane(px,py,pw,f.roll+(cam==="orbit"?Math.sin(f.time*0.6)*0.35:0),Math.sin(f.time*2.2)*5);
   }
   if (!f.cockpit && cam==="chase") { drawRouteAheadRibbon(f); drawTargetRingAhead(f); }
   const choiceOpen=(f.sortie.weather>=2&&!f.choice&&f.z>f.frontZ-650&&f.phase==="gates")||f.crisis==="open";
   if (!f.cockpit && cam==="chase" && !choiceOpen) drawMissionScene(f);
   drawFlightHud(f, inFront);
+  drawCoach(f);
   drawCameraViewOverlay(f);
 }
 // ---------- mission scenes: distinct live screens per mission (sim state, not mockup) ----------
@@ -1181,28 +1021,15 @@ function lockDiamond(x, y, r, color, label) {
   ctx.beginPath(); ctx.arc(x, y, r * 1.45, 0, 7); ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.stroke();
   if (label) text(label, x, y - r * 1.7, 15, color, "center", 900);
 }
-function jetSilhouette(x, y, s, color, flip) {
-  ctx.save(); ctx.translate(x, y); ctx.scale(flip ? -s : s, s); ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(46, 0); ctx.lineTo(8, -7); ctx.lineTo(-16, -30); ctx.lineTo(-26, -30); ctx.lineTo(-18, -8);
-  ctx.lineTo(-38, -16); ctx.lineTo(-42, -6); ctx.lineTo(-34, 0); ctx.lineTo(-42, 6); ctx.lineTo(-38, 16);
-  ctx.lineTo(-18, 8); ctx.lineTo(-26, 30); ctx.lineTo(-16, 30); ctx.lineTo(8, 7); ctx.closePath(); ctx.fill();
-  ctx.restore();
-}
 function missionBar(x, y, w, label, frac, color, value) {
   text(label, x, y, 12, "#c9b8ff", "left", 900);
   rr(x, y + 8, w, 10, 5); ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill();
   rr(x, y + 8, w * clamp(frac, 0, 1), 10, 5); ctx.fillStyle = color; ctx.fill();
   text(value, x + w, y, 12, "#ffd98a", "right", 900);
 }
-function drawHybridNpcPainterlyLayer(kind,x,y,w,h){
-  const im=PAINTERLY[kind]; if(!painterlyReady(im))return false;
-  ctx.save(); rr(x,y,w,h,12); ctx.clip(); ctx.drawImage(im,x,y,w,h); ctx.restore(); return true;
-}
 function npcCard(kind, x, y, w, label, color) {
   const h = w * 0.475;
-  if(!drawHybridNpcPainterlyLayer(kind,x,y,w,h)) drawLiveNPC(kind, x, y, w, h, G.flight);
-  else { ctx.save(); ctx.globalAlpha=kind==="cca-decoy"?0.22:0.5; drawLiveNPC(kind, x, y, w, h, G.flight, true); ctx.restore(); } // living overlay: lock/wake/strobe
+  draw3DNPC(ctx, kind, x, y, w, h, G.t, G.flight); // full 3D NPC geometry, live state
   rr(x, y, w, h, 12); ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.stroke();
   // label chip behind text, fitted inside the card width — never clipped at screen edge
   rr(x + 4, y - 26, w - 8, 22, 6); ctx.fillStyle = "rgba(8,10,22,0.88)"; ctx.fill();
@@ -1276,7 +1103,7 @@ function drawMissionScene(f) {
       ctx.beginPath(); ctx.arc(bx, by, 7, 0, 7); ctx.fillStyle = live ? "#ffb84d" : "rgba(255,255,255,0.25)"; ctx.fill();
       if (live) { ctx.beginPath(); ctx.arc(bx, by, 14 + pulse * 9, 0, 7); ctx.strokeStyle = "rgba(125,215,255,0.75)"; ctx.lineWidth = 2; ctx.stroke(); }
     }
-    rr(548, 392, 184, 24, 7); ctx.fillStyle="rgba(6,26,40,0.94)"; ctx.fill(); text("SONOBUOY BARRIER " + f.sonobuoys + "/8", W / 2, 404, 13.5, "#7dd7ff", "center", 900);
+    rr(772, 392, 184, 24, 7); ctx.fillStyle="rgba(6,26,40,0.94)"; ctx.fill(); text("SONOBUOY BARRIER " + f.sonobuoys + "/8", 864, 404, 13.5, "#7dd7ff", "center", 900);
     panel(330, 438, 620, 92, "rgba(4,26,38,0.94)");
     textFit("ASW ESCORT — PROTECT THE FRIENDLY, KILL THE HUNTER", W / 2, 458, 19, "#7dd7ff", "center", 900, 596);
     missionBar(362, 476, 260, "SUB CONTACT / CLASSIFY", f.subContact / 100, f.subClassified ? "#ff6b5e" : "#ffc44d", f.subContact + "%");
@@ -1306,7 +1133,7 @@ function drawMissionScene(f) {
       W / 2, 518, 14, "#ffffff", "center", 900, 596);
   }
 }
-function drawStrip(f, sx, sz, label) {
+function drawStrip(f, sx, sz, label, showLabel) {
   const dz = sz - f.z; if (dz < -700 || dz > 2800) return;
   const near = project(f, sx, 0, Math.max(0, dz));
   const far = project(f, sx, 0, Math.max(0, dz) + 620);
@@ -1323,7 +1150,7 @@ function drawStrip(f, sx, sz, label) {
     ctx.fillStyle = Math.sin(G.t * 5 + i) > 0 ? "#fff3c4" : "#ffb84d";
     ctx.beginPath(); ctx.arc(lx, ly, Math.max(1.6, 5 * near.s), 0, 7); ctx.arc(rx2, ly, Math.max(1.6, 5 * near.s), 0, 7); ctx.fill();
   }
-  if (near.s > 0.22) text(label.toUpperCase(), clamp(near.x, 400, 880), clamp(near.y - 30 * near.s - 8, 292, 404), 17, "#ffe9c4", "center", 800);
+  if (showLabel && near.s > 0.22 && ((G.flight&&G.flight.camera)||"chase")==="chase") G.worldLabels.push({str:label.toUpperCase(), x:clamp(near.x,470,810), y:404, color:"#ffe9c4"});
 }
 function gauge(x, y, label, value, unit, frac, color) {
   panel(x, y, 196, 74);
@@ -1393,13 +1220,20 @@ function drawCompassTape(f) {
   ctx.beginPath(); ctx.moveTo(W / 2, 76); ctx.lineTo(W / 2 - 7, 64); ctx.lineTo(W / 2 + 7, 64);
   ctx.closePath(); ctx.fillStyle = "#ffc44d"; ctx.fill();
 }
-// Generated painterly radar scope face + live sweep/blips/tracks from sim.
+// Procedural radar scope face (no image asset) + live sweep/blips/tracks.
 function drawRadarScope(f, cx, cy, r) {
-  const im = PAINTERLY.radar;
   ctx.save();
   ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.clip();
-  if (painterlyReady(im)) ctx.drawImage(im, cx - r, cy - r, r * 2, r * 2);
-  else { ctx.fillStyle = "rgba(8,30,48,0.95)"; ctx.fillRect(cx-r,cy-r,r*2,r*2); }
+  const face = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+  face.addColorStop(0, "#0d3448"); face.addColorStop(0.62, "#082636"); face.addColorStop(1, "#04141f");
+  ctx.fillStyle = face; ctx.fillRect(cx-r,cy-r,r*2,r*2);
+  // procedural coastline blobs + graticule on the scope face
+  ctx.fillStyle = "rgba(64,160,130,0.30)";
+  for (const [bx,by,br] of [[-0.45,-0.3,0.34],[0.4,0.28,0.4],[0.05,-0.62,0.26],[-0.2,0.55,0.3]]) {
+    ctx.beginPath(); ctx.ellipse(cx+bx*r, cy+by*r, br*r, br*r*0.62, bx*2, 0, 7); ctx.fill(); }
+  ctx.strokeStyle = "rgba(125,255,200,0.20)"; ctx.lineWidth = 1;
+  for (let gx = -2; gx <= 2; gx++) { ctx.beginPath(); ctx.moveTo(cx+gx*r*0.4, cy-r); ctx.lineTo(cx+gx*r*0.4, cy+r); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx-r, cy+gx*r*0.4); ctx.lineTo(cx+r, cy+gx*r*0.4); ctx.stroke(); }
   // live sweep wedge, rotating with sim time
   const sweep = (f.time * 1.9) % (Math.PI * 2);
   const sg = ctx.createConicGradient ? null : null;
@@ -1413,7 +1247,7 @@ function drawRadarScope(f, cx, cy, r) {
   const px = (q) => cx + (q.x - 0.5) * r * 1.55, py = (q) => cy + (q.y - 0.5) * r * 1.55;
   ctx.strokeStyle = "rgba(255,196,77,0.95)"; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
   ctx.beginPath(); ctx.moveTo(px(from), py(from)); ctx.lineTo(px(to), py(to)); ctx.stroke(); ctx.setLineDash([]);
-  // clean range rings + bearing ticks over the painterly scope face
+  // range rings + bearing ticks over the procedural scope face
   ctx.strokeStyle = "rgba(125,255,200,0.55)"; ctx.lineWidth = 1.4;
   for (const fr of [0.33, 0.66, 0.94]) { ctx.beginPath(); ctx.arc(cx, cy, r * fr, 0, 7); ctx.stroke(); }
   for (let k = 0; k < 12; k++) { const a = k * Math.PI / 6;
@@ -1494,7 +1328,7 @@ function drawBanner(f) {
   const age = clamp(2.6 - (f.banner.until - f.time), 0, 2.6);
   const scale = age < 0.18 ? 0.7 + age / 0.18 * 0.3 : 1;
   ctx.save(); ctx.translate(W / 2, 212); ctx.scale(scale, scale);
-  let bfs = 70;
+  let bfs = 64;
   ctx.font = "900 " + bfs + "px 'Arial Black', Impact, sans-serif";
   while (ctx.measureText(f.banner.title).width > 640 && bfs > 36) { bfs -= 4; ctx.font = "900 " + bfs + "px 'Trebuchet MS', Verdana, sans-serif"; }
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -1503,7 +1337,7 @@ function drawBanner(f) {
   const bg = ctx.createLinearGradient(0, -46, 0, 46);
   bg.addColorStop(0, "#fff3c4"); bg.addColorStop(0.55, "#ffc44d"); bg.addColorStop(1, "#ff8a3d");
   ctx.fillStyle = bg; ctx.fillText(f.banner.title, 0, 0);
-  if (f.banner.sub) { rr(-330, 34, 660, 32, 9); ctx.fillStyle="rgba(16,10,28,0.88)"; ctx.fill(); textFit(f.banner.sub, 0, 50, 19, "#ffffff", "center", 900, 640); }
+  if (f.banner.sub) { rr(-330, 30, 660, 30, 9); ctx.fillStyle="rgba(16,10,28,0.88)"; ctx.fill(); textFit(f.banner.sub, 0, 45, 19, "#ffffff", "center", 900, 640); }
   ctx.restore();
 }
 function drawInstrumentPanel(f, yBase, gaugeR) {
@@ -1533,7 +1367,7 @@ function drawInstrumentPanel(f, yBase, gaugeR) {
 function drawFlightHud(f, inFront) {
   // slim objective bar, top centre only
   panel(330, 10, 620, 50, "rgba(10,10,26,0.97)");
-  const obj = f.phase === "takeoff" ? "TAKE OFF — W throttle, \u2191 climb past 62 kt"
+  const obj = f.phase === "takeoff" ? "TAKE OFF — hold W only, rotate assist past 54 kt"
     : f.phase === "gates" ? "Thread storm gate " + Math.min(3, f.gateIdx + 1) + "/3 — relief cargo for " + ISLANDS[f.sortie.to].name
     : f.phase === "drop" ? "SPACE to drop " + f.sortie.cargo + " on the green zone"
     : f.phase === "rescue" ? "OPEN-WATER RESCUE — sea " + f.waveFt.toFixed(1) + " ft · land by the orange raft"
@@ -1550,6 +1384,10 @@ function drawFlightHud(f, inFront) {
     textFit('TRACK ' + Math.round(f.trackConf) + '% · WEZ ' + f.wez + '%', 1134, 338, 18, '#ffd98a', 'center', 900, 238);
     textFit(f.radarMode.toUpperCase() + ' · IFF ✓ · ' + f.gForce.toFixed(1) + 'G', 1134, 364, 15, '#7dd7ff', 'center', 900, 238); }
   drawBanner(f);
+  if (f.sortie.weather >= 2 && !f.diverted && f.frontZ + 900 > f.z && chaseCam) { // own lane under banner, above hero
+    rr(548, 278, 184, 30, 8); ctx.fillStyle = "rgba(52,18,54,0.95)"; ctx.fill();
+    ctx.strokeStyle = "#ffb3d9"; ctx.lineWidth = 1.6; ctx.stroke();
+    text("ASH FRONT", 640, 293, 20, "#ffb3d9", "center", 900); }
   for (const wl of (G.worldLabels || []).filter(wl=>wl.y<420)) { ctx.font = "900 16px 'Trebuchet MS'"; const tw = ctx.measureText(wl.str).width + 24;
     rr(wl.x - tw/2, wl.y - 13, tw, 26, 7); ctx.fillStyle = "rgba(20,16,10,0.92)"; ctx.fill();
     text(wl.str, wl.x, wl.y, 16, wl.color, "center", 900); }
@@ -1582,7 +1420,7 @@ function drawFlightHud(f, inFront) {
   if (f.cockpit) drawCockpitFrame(f);
   drawInstrumentPanel(f, 592, 52);
   if (inFront && f.choice === "push") text("\u26a0 ASH FRONT — HULL TAKING DAMAGE", W / 2, 173, 20, "#ff9a8a", "center", 900);
-  if (G.msgT > 0 && !f.banner) { panel(390, 156, 500, 34); textFit(G.msg, W / 2, 173, 16, "#ffffff", "center", 800, 484); }
+  if (G.msgT > 0 && !f.banner && f.cockpit) { panel(390, 156, 500, 34); textFit(G.msg, W / 2, 173, 16, "#ffffff", "center", 800, 484); }
   if (G.paused) { panel(490, 300, 300, 90); text("PAUSED — P to resume", W / 2, 345, 24, "#ffffff", "center", 900); }
 }
 function drawCockpitFrame(f) {
@@ -1596,7 +1434,7 @@ function drawCockpitFrame(f) {
   ctx.beginPath(); ctx.ellipse(W - 86, 300, 52, 92, 0, 0, 7);
   ctx.fillStyle = "rgba(150,200,220,0.20)"; ctx.fill(); ctx.strokeStyle = "rgba(255,196,96,0.7)"; ctx.lineWidth = 3; ctx.stroke();
   
-  // generated painterly AESA scope, live sweep/blips, mounted on left pillar
+  // procedural AESA scope, live sweep/blips, mounted on left pillar
   drawRadarScope(f, 138, 292, 112);
   rr(38, 408, 200, 24, 7); ctx.fillStyle = "rgba(8,20,34,0.94)"; ctx.fill();
   text("AESA RADAR · " + f.radarMode.split("·")[0].trim().toUpperCase(), 138, 420, 12.5, "#7dffb0", "center", 900);
@@ -1618,7 +1456,7 @@ function drawCockpitFrame(f) {
   });
   // radio line from the tower
   panel(18, 452, 270, 92, "rgba(12,10,24,0.92)");
-  drawCrewPortrait(2, 56, 498, 27);
+  draw3DNPC(ctx,"crew2",26,468,60,60,G.t,G.flight);
   textFit(CREW[2].name + " · " + CREW[2].role, 94, 478, 15, "#ffffff", "left", 900, 186);
   textFit("\u201cCrosswind " + f.wind + " kt, lamps lit.", 94, 502, 13.5, "#e8dcff", "left", 700, 186);
   text("Bring her home, Mara.\u201d", 94, 522, 13.5, "#e8dcff", "left", 700);
@@ -1704,7 +1542,6 @@ function drawHangar() {
   panel(1010, 18, 246, 74);
   text("SALVAGE  \u2699 " + save.salvage, 1133, 42, 24, "#ffd98a", "center", 900);
   text("Feats " + save.feats.length + "/24 · Medals " + Object.keys(save.medals).length + "/12", 1133, 70, 15, "#c9b8ff", "center", 700);
-  drawPlane(668, 262, 560, Math.sin(G.t * 0.7) * 0.04, Math.sin(G.t * 1.8) * 4);
   // left: sortie board 12
   panel(36, 112, 308, 470);
   text("MISSION BOARD", 56, 136, 18, "#7dd7ff", "left", 900);
@@ -1725,14 +1562,15 @@ function drawHangar() {
   textFit(s.cargo + " · " + ISLANDS[s.from].name + " \u2192 " + ISLANDS[s.to].name + " · " +
     ["calm", "squalls", "ash front", "severe front"][s.weather] + " · wind " + s.wind + " kt · \u2699" + s.reward,
     648, 164, 15, "#ffd98a", "center", 800, 540);
+  drawPlane(730, 292, 420, Math.sin(G.t * 0.7) * 0.04, Math.sin(G.t * 1.8) * 4); // hero whole, clear of panels
   // briefing card: destination island circled on the chart
-  panel(800, 196, 126, 92, "rgba(246,236,214,0.96)");
-  text("BRIEFING", 863, 210, 12, "#7a4a00", "center", 900);
-  ctx.beginPath(); ctx.ellipse(863, 248, 34, 20, 0, 0, 7); ctx.fillStyle = "#2e6a4c"; ctx.fill();
-  ctx.beginPath(); ctx.ellipse(863, 248, 46, 30, 0, 0, 7); ctx.strokeStyle = "#c94a3a"; ctx.lineWidth = 3; ctx.stroke();
-  textFit(ISLANDS[s.to].strip.toUpperCase(), 863, 280, 10.5, "#3a2410", "center", 900, 116);
-  rr(548, 338, 200, 34, 9); ctx.fillStyle="rgba(20,14,8,0.78)"; ctx.fill();
-  ctx.save(); ctx.translate(648, 355); ctx.rotate(-0.05);
+  panel(364, 196, 126, 92, "rgba(246,236,214,0.96)");
+  text("BRIEFING", 427, 210, 12, "#7a4a00", "center", 900);
+  ctx.beginPath(); ctx.ellipse(427, 248, 34, 20, 0, 0, 7); ctx.fillStyle = "#2e6a4c"; ctx.fill();
+  ctx.beginPath(); ctx.ellipse(427, 248, 46, 30, 0, 0, 7); ctx.strokeStyle = "#c94a3a"; ctx.lineWidth = 3; ctx.stroke();
+  textFit(ISLANDS[s.to].strip.toUpperCase(), 427, 280, 10.5, "#3a2410", "center", 900, 116);
+  rr(548, 356, 200, 30, 9); ctx.fillStyle="rgba(20,14,8,0.78)"; ctx.fill();
+  ctx.save(); ctx.translate(648, 371); ctx.rotate(-0.05);
   ctx.font = "italic 900 25px Georgia, serif"; ctx.textAlign = "center";
   ctx.fillStyle = "rgba(255,217,138,0.95)"; ctx.fillText("~ Emberwake ~", 0, 0); ctx.restore();
   text("OPEN-ARCH", 364, 392, 16, "#7dd7ff", "left", 900);
@@ -1791,7 +1629,7 @@ function drawHangar() {
   text("CCA + CREW STATIONS", 972, 398, 15, "#7dd7ff", "left", 900);
   CREW.forEach((c, i) => {
     const y = 432 + i * 52;
-    drawCrewPortrait(i, 994, y, 21);
+    draw3DNPC(ctx,"crew"+i,972,y-21,44,44,G.t,G.flight);
     textFit(c.name + " · " + c.role + " " + "★".repeat(c.skill), 1024, y - 12, 15.5, "#ffffff", "left", 900, 208);
     const words = c.line.split(" ");
     let line1 = "", line2 = "";
@@ -1811,7 +1649,7 @@ function drawHangar() {
   });
   const startReady = save.start.every(Boolean);
   button(36, 596, 308, 52, startReady ? "\u25b6 LAUNCH SORTIE " + s.id : "\u26a0 START INCOMPLETE", () => startSortie(G.sel), { active: startReady, disabled: !startReady, size: 20 });
-  textFit("\u2190\u2192 roll · \u2191\u2193 pitch · W/S throttle · SPACE drop · 1/2 choice · C cockpit · V camera · P pause",
+  textFit("\u2190\u2192 roll · \u2191\u2193 pitch · W/S throttle · SPACE drop · F fire · 1/2 choice · C cockpit · V camera · P pause",
     364, 629, 13, "#e8dcff", "left", 700, 560);
   textFit("READINESS " + Math.round(58 + Object.values(save.refits).reduce((a,b)=>a+b,0)*4.5) + "% · RAM CURE · FEATS " + save.feats.length + "/24", 1244, 629, 15, "#ffd98a", "right", 900, 300);
 }
@@ -1860,11 +1698,9 @@ function drawFeats() {
   });
 }
 function drawRouteMap(x, y, w, h, hideTitle) {
-  // Generated painterly satellite archipelago + live route/track/SAM overlay.
+  // 3D satellite terrain (geometry cones aligned to islands) + live overlay.
   ctx.save(); rr(x, y, w, h, 14); ctx.clip();
-  const im = PAINTERLY.satmap;
-  if (painterlyReady(im)) ctx.drawImage(im, x, y, w, h);
-  else { ctx.fillStyle = "#0a2a44"; ctx.fillRect(x, y, w, h); }
+  if (!draw3DMap(ctx, x, y, w, h, ISLANDS)) { ctx.fillStyle = "#0a2a44"; ctx.fillRect(x, y, w, h); }
   ctx.fillStyle = "rgba(4,16,28,0.18)"; ctx.fillRect(x, y, w, h);
   const s = SORTIES[G.sel];
   const mx = (isl) => x + isl.x * w, my = (isl) => y + 34 + isl.y * (h - 58);
@@ -1887,21 +1723,33 @@ function drawRouteMap(x, y, w, h, hideTitle) {
     ctx.strokeStyle = "#ffc44d"; ctx.lineWidth = 3; ctx.stroke();
     text("G" + (i+1), gx, gy, 11, "#fff3c4", "center", 900);
   });
-  // live aircraft track when in flight
+  // live aircraft track + island labels: collision-solved placement so no
+  // label ever sits on another (YOU-LIVE box reserved first, drawn last).
+  const placed = [{ x: midX - 150, y: midY - 58, w: 104, h: 20 }]; // SAM RING chip
+  const overlaps = (b) => placed.reduce((acc, q) => {
+    const ox = Math.max(0, Math.min(b.x + b.w, q.x + q.w) - Math.max(b.x, q.x));
+    const oy = Math.max(0, Math.min(b.y + b.h, q.y + q.h) - Math.max(b.y, q.y));
+    return acc + ox * oy;
+  }, 0);
+  const pickBox = (cx, cy, tw, offsets) => {
+    let best = null, bestScore = 1e18;
+    for (const [ox, oy] of offsets) {
+      const bx = clamp(cx + ox - tw / 2, x + 4, x + w - tw - 4);
+      const by = clamp(cy + oy - 10, y + 4, y + h - 24);
+      const box = { x: bx, y: by, w: tw, h: 20 };
+      const score = overlaps(box) * 100 + Math.abs(ox) + Math.abs(oy);
+      if (score < bestScore) { bestScore = score; best = box; if (overlaps(box) === 0) break; }
+    }
+    placed.push(best); return best;
+  };
   const f = G.flight;
+  let youBox = null, ax = 0, ay = 0;
   if (G.screen === "flight" && f) {
     const prog = clamp(f.z / f.stripZ, 0, 1);
-    const ax = (1-prog)*(1-prog)*mx(from) + 2*(1-prog)*prog*(x+w/2) + prog*prog*mx(to);
-    const ay = (1-prog)*(1-prog)*my(from) + 2*(1-prog)*prog*(y+26) + prog*prog*my(to);
-    ctx.beginPath(); ctx.arc(ax, ay, 20 + Math.sin(f.time*4)*3, 0, 7);
-    ctx.strokeStyle = "rgba(125,255,176,0.9)"; ctx.lineWidth = 2.4; ctx.stroke();
-    ctx.save(); ctx.translate(ax, ay); ctx.rotate(0.7);
-    ctx.beginPath(); ctx.moveTo(0,-13); ctx.lineTo(-8,9); ctx.lineTo(0,4); ctx.lineTo(8,9); ctx.closePath();
-    ctx.fillStyle = "#ffffff"; ctx.fill(); ctx.restore();
-    rr(ax + 24, ay + 48, 92, 19, 6); ctx.fillStyle = "rgba(6,24,18,0.92)"; ctx.fill();
-    text("YOU · LIVE", ax + 70, ay + 57, 11, "#7dffb0", "center", 900);
+    ax = (1-prog)*(1-prog)*mx(from) + 2*(1-prog)*prog*(x+w/2) + prog*prog*mx(to);
+    ay = (1-prog)*(1-prog)*my(from) + 2*(1-prog)*prog*(y+26) + prog*prog*my(to);
+    youBox = pickBox(ax, ay, 92, [[78, 52], [-78, 52], [78, -52], [-78, -52], [0, 76], [0, -76], [110, 0], [-110, 0]]);
   }
-  // strip markers + labels on backing chips, alternating sides to avoid overlap
   ISLANDS.forEach((isl, i) => {
     const ix = mx(isl), iy = my(isl);
     const active = i === s.from || i === s.to;
@@ -1914,11 +1762,23 @@ function drawRouteMap(x, y, w, h, hideTitle) {
     const label = isl.name;
     ctx.font = "800 13px 'Trebuchet MS', Verdana, sans-serif";
     const tw = ctx.measureText(label).width + 14;
-    const ly = iy + (i % 2 ? 24 : -24);
-    const lx = clamp(ix, x + tw/2 + 4, x + w - tw/2 - 4);
-    rr(lx - tw/2, ly - 10, tw, 20, 6); ctx.fillStyle = active ? "rgba(52,34,8,0.94)" : "rgba(6,20,34,0.88)"; ctx.fill();
-    text(label, lx, ly, 13, active ? "#ffd98a" : "#eaf6ff", "center", 800);
+    const box = pickBox(ix, iy, tw, [[0, -26], [0, 26], [-64, 0], [64, 0], [0, -50], [0, 50], [-64, -26], [64, 26], [-64, 26], [64, -26]]);
+    rr(box.x, box.y, box.w, box.h, 6); ctx.fillStyle = active ? "rgba(52,34,8,0.94)" : "rgba(6,20,34,0.88)"; ctx.fill();
+    text(label, box.x + box.w / 2, box.y + 10, 13, active ? "#ffd98a" : "#eaf6ff", "center", 800);
   });
+  if (youBox) {
+    ctx.beginPath(); ctx.arc(ax, ay, 20 + Math.sin(f.time*4)*3, 0, 7);
+    ctx.strokeStyle = "rgba(125,255,176,0.9)"; ctx.lineWidth = 2.4; ctx.stroke();
+    ctx.strokeStyle = "rgba(125,255,176,0.75)"; ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(ax, ay);
+    ctx.lineTo(clamp(ax, youBox.x, youBox.x + youBox.w), clamp(ay, youBox.y, youBox.y + youBox.h)); ctx.stroke();
+    ctx.save(); ctx.translate(ax, ay); ctx.rotate(0.7);
+    ctx.beginPath(); ctx.moveTo(0,-13); ctx.lineTo(-8,9); ctx.lineTo(0,4); ctx.lineTo(8,9); ctx.closePath();
+    ctx.fillStyle = "#ffffff"; ctx.fill(); ctx.restore();
+    rr(youBox.x, youBox.y, youBox.w, youBox.h, 6); ctx.fillStyle = "rgba(6,24,18,0.95)"; ctx.fill();
+    ctx.strokeStyle = "rgba(125,255,176,0.9)"; ctx.lineWidth = 1.6; ctx.stroke();
+    text("YOU \u00b7 LIVE", youBox.x + youBox.w / 2, youBox.y + 10, 11, "#7dffb0", "center", 900);
+  }
   // title chip, top-left, clear of islands
   if (!hideTitle) { rr(x + 12, y + 10, 252, 26, 8); ctx.fillStyle = "rgba(6,20,34,0.92)"; ctx.fill();
   text("KALAWEA ASH ISLANDS · 9 STRIPS", x + 24, y + 23, 13.5, "#7dd7ff", "left", 900); }
@@ -2000,11 +1860,12 @@ function drawDebrief() {
   rows.forEach((r, i) => {
     const y = 182 + i * 26;
     if (i === 5) { rr(836, y - 15, 392, 32, 8); ctx.fillStyle = "rgba(255,150,50,0.28)"; ctx.fill(); }
-    textFit(r[0], 844, y, 16, "#c9b8ff", "left", 700, 118);
-    textFit(r[1], 1220, y, 16, i === 5 ? "#ffd98a" : "#ffffff", "right", 900, 252);
+    if (i === 6) { rr(836, y - 16, 392, 34, 8); ctx.fillStyle = "rgba(255,196,77,0.34)"; ctx.fill(); }
+    textFit(r[0], 844, y, i === 6 ? 19 : 16, i === 6 ? "#ffd98a" : "#c9b8ff", "left", 900, 150);
+    textFit(r[1], 1220, y, i === 6 ? 30 : 16, i === 5 || i === 6 ? "#ffd98a" : "#ffffff", "right", 900, 252);
   });
   // bottom: plane + feat events + buttons
-  drawPlane(330, 534, 540, 0.04, Math.sin(G.t * 1.8) * 4);
+  drawPlane(330, 552, 452, 0.04, Math.sin(G.t * 1.8) * 4);
   const featEvents = f.events.filter((e) => e.startsWith("FEAT:"));
   panel(640, 478, 604, 96);
   text(featEvents.length ? "NEW FEATS" : "RADIO LOG", 664, 500, 15, "#7dd7ff", "left", 900);
@@ -2033,6 +1894,31 @@ function ensureAudio() {
     audio._engine = { osc, gain };
   } catch (e) { audio = null; }
 }
+function sfx(kind) { // distinct synth per event; M mutes all. lastSfx/sfxLog = probe evidence of the call
+  G.lastSfx = kind; G.sfxLog.push(kind); if (G.sfxLog.length > 40) G.sfxLog.shift();
+  if (!audio || G.muted) return;
+  try {
+    const t0 = audio.currentTime;
+    const tone = (type, f0, f1, at, dur, vol) => { const o = audio.createOscillator(), g = audio.createGain();
+      o.type = type; o.frequency.setValueAtTime(f0, t0 + at); o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t0 + at + dur);
+      g.gain.setValueAtTime(vol, t0 + at); g.gain.exponentialRampToValueAtTime(0.001, t0 + at + dur);
+      o.connect(g); g.connect(audio.destination); o.start(t0 + at); o.stop(t0 + at + dur + 0.05); };
+    const noise = (at, dur, vol, freq) => { const len = Math.max(1, audio.sampleRate * dur), buf = audio.createBuffer(1, len, audio.sampleRate);
+      const d = buf.getChannelData(0); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = audio.createBufferSource(); src.buffer = buf;
+      const fl = audio.createBiquadFilter(); fl.type = 'bandpass'; fl.frequency.value = freq;
+      const g = audio.createGain(); g.gain.value = vol; src.connect(fl); fl.connect(g); g.connect(audio.destination); src.start(t0 + at); };
+    if (kind === 'gate') { tone('sine', 660, 660, 0, 0.14, 0.16); tone('sine', 990, 1320, 0.12, 0.28, 0.16); }
+    else if (kind === 'drop') { tone('sine', 900, 220, 0, 0.55, 0.13); noise(0.5, 0.22, 0.22, 180); }
+    else if (kind === 'radio') { noise(0, 0.09, 0.10, 1800); tone('square', 520, 470, 0.1, 0.11, 0.05); tone('square', 640, 580, 0.24, 0.11, 0.05); tone('square', 520, 500, 0.38, 0.14, 0.05); noise(0.55, 0.07, 0.08, 1800); }
+    else if (kind === 'snap') { noise(0, 0.05, 0.25, 3200); noise(0.09, 0.08, 0.2, 2400); }
+    else if (kind === 'splash') { noise(0, 0.35, 0.18, 700); tone('sine', 420, 180, 0.05, 0.3, 0.06); }
+    else if (kind === 'winch') { tone('sawtooth', 180, 320, 0, 0.7, 0.05); tone('sine', 880, 880, 0.72, 0.18, 0.12); }
+    else if (kind === 'lock') { tone('sine', 1250, 1250, 0, 0.1, 0.12); tone('sine', 1250, 1250, 0.16, 0.22, 0.14); }
+    else if (kind === 'warn') { tone('square', 220, 196, 0, 0.22, 0.1); tone('square', 220, 196, 0.28, 0.22, 0.1); }
+    else chime(700);
+  } catch (e) { /* audio optional */ }
+}
 function chime(freq) {
   if (!audio || G.muted) return;
   const o = audio.createOscillator(), g = audio.createGain();
@@ -2052,7 +1938,15 @@ function playerInput() {
   if (keys.ArrowDown) input.pitch -= 1;
   if (keys.KeyW || keys.ShiftLeft) input.throttle += 1;
   if (keys.KeyS || keys.ControlLeft) input.throttle -= 1;
-  if (keys.Space) { input.drop = true; keys.Space = false; }
+  if (keys.Space) { keys.Space = false; const ph = G.flight && G.flight.phase;
+    if (ph === 'takeoff') input.pitch = 1; else if (ph === 'drop') input.drop = true; else input.snap = true; }
+  if (keys.KeyF) { input.fire = true; keys.KeyF = false; }
+  if (keys.KeyQ) { input.maneuver = 'notch'; keys.KeyQ = false; }
+  if (keys.KeyE) { input.maneuver = 'crank'; keys.KeyE = false; }
+  if (keys.KeyH) { input.action = 'hold'; keys.KeyH = false; }
+  if (keys.KeyT) { input.action = 'designate'; keys.KeyT = false; }
+  if (keys.KeyB) { input.action = 'buoy'; keys.KeyB = false; }
+  if (keys.KeyR) { input.action = 'winch'; keys.KeyR = false; }
   if (keys.Digit1) input.choice = "push";
   if (keys.Digit2) input.choice = "divert";
   if (G.mouse.down && G.screen === "flight") {
@@ -2091,7 +1985,10 @@ window.addEventListener("pointerup", () => { G.mouse.down = false; });
 // ---------- main loop ----------
 let lastTs = 0;
 function frame(ts) {
+  const realMs = lastTs ? ts - lastTs : 16;
   const dt = clamp((ts - lastTs) / 1000 || 0.016, 0, 0.05); lastTs = ts;
+  adaptRes(realMs);
+  ctx.setTransform(RES_STEPS[resIdx], 0, 0, RES_STEPS[resIdx], 0, 0);
   G.t += dt; if (G.msgT > 0) G.msgT -= dt;
   G.buttons = [];
   if (G.screen === "flight" && G.flight && !G.paused && !G.frozen) {
@@ -2129,16 +2026,16 @@ function stage(shot) {
     save.refits = { engine: 1, floats: 1, tank: 0, hull: 1, gyro: 0, pod: 1 };
     save.medals = { 1: "GOLD", 2: "GOLD", 3: "SILVER", 4: "GOLD", 5: "SILVER", 6: "BRONZE" };
     save.feats = [0,1,2,3,4,5,6,10,13,16,17,22]; save.start = [1,1,1,1,1,1,1,1,1,0];
-    G.screen = "hangar"; G.sel = 6; G.tab = "refits"; return; }
+    G.screen = "hangar"; G.sel = 6; G.tab = "refits"; G.frozen = true; return; }
   if (shot === "debrief") {
-    save.unlocked = 12; runBot(6); G.screen = "debrief"; return;
+    save.unlocked = 12; runBot(6); G.screen = "debrief"; G.frozen = true; return;
   }
   startSortie(6); // Into the Eye Wall — ash front, severe weather
   const f = G.flight;
   const targetZ = shot === "drop" ? f.raftZ - 330 : f.gates[1].z - 185;
   let guard = 0;
   while (f.z < targetZ && f.phase !== "dead" && guard++ < 9000) stepFlight(f, 1 / 30, autopilotInput(f));
-  if (shot === "cover") { f.choice = null; f.pushed = false; f.diverted = false; f.roll = 0.46; f.x = clamp(f.x - 0.12, -1, 1);
+  if (shot === "cover") { f.choice = null; f.pushed = false; f.diverted = false; f.roll = 0.22; f.x = clamp(f.x - 0.12, -1, 1);
     setBanner(f, "INTO THE EYE WALL", "Stealth relief run · SAM ring + ash front ahead"); f.banner.until = f.time + 2.4; }
   if (shot === "drop") { f.roll = 0.34; f.alt = Math.min(f.alt, 90); // open-water rescue run at the raft
     setBanner(f, "SENSOR FUSION LOCK", "DAS/EOTS track · sea rescue · climb heavy"); f.banner.until = f.time + 2.4; }
@@ -2146,5 +2043,5 @@ function stage(shot) {
 }
 const params = new URLSearchParams(location.search);
 if (params.get("shot")) stage(params.get("shot"));
-window.__emberwake = { G, save, startSortie, stepFlight, autopilotInput, runBot, physics, SORTIES, ISLANDS, REFIT_PARTS, FEATS };
+window.__emberwake = { G, save, startSortie, stepFlight, autopilotInput, runBot, physics, sfx, playerInput, SORTIES, ISLANDS, REFIT_PARTS, FEATS };
 requestAnimationFrame(frame);

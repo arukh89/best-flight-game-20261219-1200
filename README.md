@@ -14,6 +14,13 @@ decide who comes home.
 
 **12 sorties · 8 war missions · 36 storm gates · 9 island strips · 18 modules · 24 feats**
 
+- EVERY ASSET FULL 3D (Three.js geometry, zero sprite/image assets):
+  hero airframe (game/src/hero3d.js) faceted lofted fuselage, swept wings
+  with winglets, canted tails, DSI intakes, serrated nozzles, 360-degree
+  orbit; world (game/src/world3d.js) volcanic terrain backdrop, NPC
+  interceptor / presidential airliner / CCA + decoy drones / SAM launcher
+  + rotating radar / submarines / frigate, crew busts, satellite terrain
+  map — all geometry; radar scope face is live procedural drawing
 - Chase view + pilot-seat cockpit (C) over a volcanic archipelago at dusk:
   six analog gauges (airspeed / altitude / heading rose / vertical speed /
   fuel / hull), compass tape, minimap, mission card, event banners
@@ -51,10 +58,15 @@ decide who comes home.
 - Earn salvage, buy 18 refits (6 parts × 3 tiers), chase 24 feats and
   gold medals across all 12 sorties and 9 named island strips
 - Keyboard + mouse, offline static files, deterministic per-sortie seed,
-  localStorage save, synthesized engine/chime audio (M to mute)
+  localStorage save, synthesized engine + distinct gate/drop/radio-crew/action audio (M to mute)
 
-Controls: ←→ roll · ↑↓ pitch · W/S throttle · SPACE drop cargo ·
-1 push / 2 divert at the ash front · C cockpit view · mouse hold to steer · P pause · Esc turnaround
+Controls: hold W alone to take off (rotate assist past 54 kt, or ↑/SPACE) ·
+←→ roll · ↑↓ pitch · W/S throttle · SPACE photo-snap (ISR) / drop cargo ·
+mission verb per sortie, coach shows the window: Q/E notch·crank (dogfight) ·
+H ROE hold (escort, F breaks ROE) · T designate then F (strike) ·
+B sonobuoy (ASW) · F HARM timing (SEAD) · F low sea-skimmer (anti-ship) ·
+R hover winch (rescue) · 1 push / 2 divert at the ash front ·
+C cockpit · V camera · mouse hold to steer · P pause · M mute · Esc turnaround
 
 Play: open `game/index.html` in a desktop browser, or `node serve.ts`
 then http://localhost:8080. Entry program: `node main.ts` (Node 22).

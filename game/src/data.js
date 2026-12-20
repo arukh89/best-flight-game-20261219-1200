@@ -38,6 +38,16 @@ export const REFIT_PARTS = [
   { key: "pod", name: "Cargo Pod", icon: "POD", tiers: ["Canvas sling", "Chute pod", "Guided drop pod"], effect: "wider drop zone" },
 ];
 export const REFIT_COST = [0, 90, 220]; // salvage per tier
+export const REFIT_TIME = [0, 9, 14]; // ramp minutes per tier — the front gets closer
+
+export const CREW = [
+  { name: "Mara Vane", role: "Pilot/Nav", initials: "MV", color: "#ffc44d", skill: 3, station: "cockpit",
+    line: "Ash on the wind. We fly anyway — the islands are waiting." },
+  { name: "Tobin Reef", role: "Engineer", initials: "TR", color: "#7dd7ff", skill: 2, station: "pod",
+    line: "Cargo lashed, pod armed. Call the drop when the zone is green." },
+  { name: "Sela Ash", role: "Radio", initials: "SA", color: "#ffb3d9", skill: 3, station: "tower",
+    line: "Stormmother tower: crosswind rising, strip lamps lit for you." },
+];
 
 export const FEATS = [
   "First sortie flown", "First storm gate threaded", "All 3 gates in one sortie",
